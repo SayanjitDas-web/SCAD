@@ -1,0 +1,1497 @@
+import sys
+import json
+import os
+import uuid
+import math
+from PySide6.QtWidgets import (QMainWindow, QToolBar, QStatusBar, QVBoxLayout, 
+                             QWidget, QDockWidget, QListWidget, QListWidgetItem, QFileDialog, 
+                             QMessageBox, QInputDialog, QGraphicsLineItem, 
+                             QGraphicsRectItem, QGraphicsEllipseItem, QGraphicsPathItem, QLineEdit,
+                             QLabel, QHBoxLayout, QPushButton, QStackedWidget, QStyle, QComboBox,
+                             QGraphicsItemGroup, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox)
+from PySide6.QtGui import QAction, QIcon, QPen, QFont, QPainter, QColor, QPixmap, QPainterPath, QTransform
+from PySide6.QtCore import Qt, QSize, QPointF, QRectF
+import qdarkstyle
+
+from app.canvas import CADCanvas, DimensionItem
+from app.models import Project, Line, Rectangle, Circle, Ellipse, Arc, Polyline, DimensionLine
+from app.ribbon import RibbonWidget
+from app.database import Database
+from app.home_screen import HomeScreen
+from app.properties_panel import PropertiesPanel
+from app.layer_panel import LayerPanel
+
+class ArrayDialog(QDialog):
+    def __init__(self, parent=None, is_polar=False):
+        super().__init__(parent)
+        self.setWindowTitle("Rectangular Array" if not is_polar else "Polar Array")
+        self.layout = QVBoxLayout(self)
+        self.form = QFormLayout()
+        self.is_polar = is_polar
+        
+        if not is_polar:
+            self.rows = QSpinBox()
+            self.rows.setRange(1, 100)
+            self.rows.setValue(2)
+            self.cols = QSpinBox()
+            self.cols.setRange(1, 100)
+            self.cols.setValue(2)
+            self.row_spacing = QDoubleSpinBox()
+            self.row_spacing.setRange(-10000, 10000)
+            self.row_spacing.setValue(50)
+            self.col_spacing = QDoubleSpinBox()
+            self.col_spacing.setRange(-10000, 10000)
+            self.col_spacing.setValue(50)
+            
+            self.form.addRow("Rows:", self.rows)
+            self.form.addRow("Columns:", self.cols)
+            self.form.addRow("Row Spacing:", self.row_spacing)
+            self.form.addRow("Col Spacing:", self.col_spacing)
+        else:
+            self.count = QSpinBox()
+            self.count.setRange(2, 360)
+            self.count.setValue(6)
+            
+            self.center_x = QDoubleSpinBox()
+            self.center_x.setRange(-10000, 10000)
+            self.center_x.setDecimals(2)
+            self.center_y = QDoubleSpinBox()
+            self.center_y.setRange(-10000, 10000)
+            self.center_y.setDecimals(2)
+            
+            self.radius = QDoubleSpinBox()
+            self.radius.setRange(1, 10000)
+            self.radius.setValue(100)
+            self.radius.setDecimals(2)
+            
+            # Equal spacing checkbox
+            from PySide6.QtWidgets import QCheckBox
+            self.equal_spacing = QCheckBox("360° Equal Spacing")
+            self.equal_spacing.setChecked(True)
+            self.equal_spacing.toggled.connect(self.on_equal_spacing_toggled)
+            
+            self.total_angle = QDoubleSpinBox()
+            self.total_angle.setRange(-360, 360)
+            self.total_angle.setValue(360)
+            self.total_angle.setEnabled(False)
+            
+            self.form.addRow("Number of items:", self.count)
+            self.form.addRow("Center X:", self.center_x)
+            self.form.addRow("Center Y:", self.center_y)
+            self.form.addRow("Radius:", self.radius)
+            self.form.addRow(self.equal_spacing)
+            self.form.addRow("Total Angle:", self.total_angle)
+
+        self.layout.addLayout(self.form)
+        
+        # Buttons
+        self.btns = QHBoxLayout()
+        self.ok_btn = QPushButton("OK")
+        self.ok_btn.clicked.connect(self.accept)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.clicked.connect(self.reject)
+        self.btns.addWidget(self.ok_btn)
+        self.btns.addWidget(self.cancel_btn)
+        self.layout.addLayout(self.btns)
+    
+    def on_equal_spacing_toggled(self, checked):
+        """Enable/disable total angle based on equal spacing checkbox."""
+        if hasattr(self, 'total_angle'):
+            if checked:
+                self.total_angle.setValue(360)
+                self.total_angle.setEnabled(False)
+            else:
+                self.total_angle.setEnabled(True)
+
+    def get_values(self):
+        if not self.is_polar:
+            return {
+                "rows": self.rows.value(),
+                "cols": self.cols.value(),
+                "row_spacing": self.row_spacing.value(),
+                "col_spacing": self.col_spacing.value()
+            }
+        else:
+            return {
+                "count": self.count.value(),
+                "center_x": self.center_x.value(),
+                "center_y": self.center_y.value(),
+                "radius": self.radius.value(),
+                "total_angle": self.total_angle.value()
+            }
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Python 2D CAD Tool")
+        self.resize(1200, 800)
+        self.setMinimumSize(1000, 600)
+        self.setMaximumSize(1920, 1080)
+        
+        self.db = Database()
+        self.project = Project(name="Untitled Project")
+        self.current_project_path = None
+        
+        # Properties Panel
+        self.props_panel = PropertiesPanel()
+        self.props_panel.property_changed.connect(self.on_property_changed)
+        
+        # Layer Panel
+        self.layer_panel = LayerPanel()
+        self.layer_panel.layer_changed.connect(self.on_layer_config_changed)
+        self.layer_panel.active_layer_changed.connect(self.on_active_layer_changed)
+        
+        # Stacked Widget for View Switching
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        
+        # 1. Home Screen
+        self.home_screen = HomeScreen(self.db)
+        self.home_screen.new_project_requested.connect(self.new_project)
+        self.home_screen.project_selected.connect(self.load_project_by_path)
+        self.home_screen.project_deleted.connect(self.delete_project_record)
+        self.home_screen.resume_btn.clicked.connect(self.show_editor)
+        self.home_screen.open_btn.clicked.connect(self.load_project)
+        self.stack.addWidget(self.home_screen)
+        
+        # 2. Editor Screen
+        self.editor_container = QWidget()
+        self.editor_layout = QVBoxLayout(self.editor_container)
+        self.editor_layout.setContentsMargins(0, 0, 0, 0)
+        self.editor_layout.setSpacing(0)
+        
+        self.ribbon = RibbonWidget()
+        self.editor_layout.addWidget(self.ribbon, 0)
+        
+        self.canvas = CADCanvas()
+        self.canvas.shape_added.connect(self.on_shape_added)
+        self.canvas.mouse_moved.connect(self.update_coords)
+        self.canvas.selection_changed.connect(self.on_canvas_selection_changed)
+        self.canvas.shape_deleted.connect(self.on_shape_deleted)
+        self.editor_layout.addWidget(self.canvas, 1)
+        
+        self.setup_sidebar()
+        self.setup_layer_dock()
+        self.setup_command_line()
+        self.stack.addWidget(self.editor_container)
+        
+        # Initial UI Setup
+        self.create_actions()
+        self.setup_menubar()
+        self.setup_status_bar()
+        self.setup_ribbon_content()
+        self.layer_panel.set_project(self.project)
+        
+        # Connect sidebar selection to canvas
+        self.list_widget.itemSelectionChanged.connect(self.on_sidebar_selection_changed)
+        
+        self.setStyleSheet(qdarkstyle.load_stylesheet_pyside6())
+
+    def create_actions(self):
+        # File Actions
+        self.new_act = QAction("&New Project", self)
+        self.new_act.setShortcut("Ctrl+N")
+        self.new_act.triggered.connect(self.new_project)
+        
+        self.save_act = QAction("&Save Project", self)
+        self.save_act.setShortcut("Ctrl+S")
+        self.save_act.triggered.connect(self.save_project)
+        
+        self.save_as_act = QAction("Save Project &As...", self)
+        self.save_as_act.setShortcut("Ctrl+Shift+S")
+        self.save_as_act.triggered.connect(self.save_project_as)
+        
+        self.load_act = QAction("&Load Project", self)
+        self.load_act.setShortcut("Ctrl+O")
+        self.load_act.triggered.connect(self.load_project)
+        
+        self.exit_act = QAction("E&xit", self)
+        self.exit_act.setShortcut("Alt+F4")
+        self.exit_act.triggered.connect(self.close)
+        
+        self.home_act = QAction("&Home Screen", self)
+        self.home_act.setShortcut("Ctrl+H")
+        self.home_act.triggered.connect(self.show_home)
+
+        # Tool Actions
+        self.select_act = QAction("Select", self)
+        self.select_act.setShortcut("S")
+        self.select_act.triggered.connect(lambda: self.canvas.set_tool("select"))
+        
+        self.line_act = QAction("Line", self)
+        self.line_act.setShortcut("L")
+        self.line_act.triggered.connect(lambda: self.canvas.set_tool("line"))
+        
+        self.rect_act = QAction("Rectangle", self)
+        self.rect_act.setShortcut("R")
+        self.rect_act.triggered.connect(lambda: self.canvas.set_tool("rect"))
+        
+        self.ellipse_act = QAction("Ellipse", self)
+        self.ellipse_act.setShortcut("E")
+        self.ellipse_act.triggered.connect(lambda: self.canvas.set_tool("ellipse"))
+        
+        self.arc_act = QAction("Arc", self)
+        self.arc_act.setShortcut("A")
+        self.arc_act.triggered.connect(lambda: self.canvas.set_tool("arc"))
+        
+        self.dim_act = QAction("Dimension", self)
+        self.dim_act.triggered.connect(lambda: self.canvas.set_tool("dimension"))
+        
+        self.poly_act = QAction("Polyline", self)
+        self.poly_act.setShortcut("P")
+        self.poly_act.triggered.connect(lambda: self.canvas.set_tool("polyline"))
+        
+        self.circle_act = QAction("Circle", self)
+        self.circle_act.setShortcut("C")
+        self.circle_act.triggered.connect(lambda: self.canvas.set_tool("circle"))
+        
+        self.pan_act = QAction("Pan", self)
+        self.pan_act.setShortcut("Shift+P")
+        self.pan_act.triggered.connect(lambda: self.canvas.set_tool("pan"))
+        
+        self.delete_act = QAction("Delete", self)
+        self.delete_act.triggered.connect(self.delete_selected)
+
+        # Group Actions
+        self.group_act = QAction("Group", self)
+        self.group_act.setShortcut("Ctrl+G")
+        self.group_act.triggered.connect(self.group_selected)
+        
+        self.ungroup_act = QAction("Ungroup", self)
+        self.ungroup_act.setShortcut("Ctrl+Shift+G")
+        self.ungroup_act.triggered.connect(self.ungroup_selected)
+
+        self.make_block_act = QAction("Create Block", self)
+        self.make_block_act.triggered.connect(self.on_make_block)
+        
+        self.insert_block_act = QAction("Insert Block", self)
+        self.insert_block_act.triggered.connect(self.on_insert_block)
+
+        self.rect_array_act = QAction("Rectangular Array", self)
+        self.rect_array_act.triggered.connect(self.on_rectangular_array)
+        
+        self.polar_array_act = QAction("Polar Array", self)
+        self.polar_array_act.triggered.connect(self.on_polar_array)
+
+        self.eraser_act = QAction("Eraser", self)
+        self.eraser_act.setShortcut("E")
+        self.eraser_act.triggered.connect(lambda: self.canvas.set_tool("eraser"))
+
+        # View Actions
+        self.zoom_in_act = QAction("Zoom In", self)
+        self.zoom_in_act.triggered.connect(self.canvas.zoom_in)
+        
+        self.zoom_out_act = QAction("Zoom Out", self)
+        self.zoom_out_act.triggered.connect(self.canvas.zoom_out)
+        
+        self.zoom_extents_act = QAction("Zoom Extents", self)
+        self.zoom_extents_act.triggered.connect(self.canvas.zoom_extents)
+        
+        self.grid_act = QAction("Grid", self)
+        self.grid_act.setCheckable(True)
+        self.grid_act.setChecked(True)
+        self.grid_act.triggered.connect(self.canvas.toggle_grid_display)
+
+        self.sidebar_act = self.dock.toggleViewAction()
+        self.sidebar_act.setText("Project Browser")
+        self.sidebar_act.setShortcut("Ctrl+B")
+
+    def setup_menubar(self):
+        menubar = self.menuBar()
+        menubar.clear()
+        
+        # File Menu
+        file_menu = menubar.addMenu("&File")
+        file_menu.addAction(self.home_act)
+        file_menu.addSeparator()
+        file_menu.addAction(self.new_act)
+        file_menu.addAction(self.save_act)
+        file_menu.addAction(self.save_as_act)
+        file_menu.addAction(self.load_act)
+        file_menu.addSeparator()
+        file_menu.addAction(self.exit_act)
+        
+        # Edit Menu
+        edit_menu = menubar.addMenu("&Edit")
+        edit_menu.addAction(self.delete_act)
+        
+        # Draw Menu
+        draw_menu = menubar.addMenu("&Draw")
+        draw_menu.addAction(self.line_act)
+        draw_menu.addAction(self.rect_act)
+        draw_menu.addAction(self.poly_act)
+        draw_menu.addAction(self.circle_act)
+        draw_menu.addAction(self.ellipse_act)
+        draw_menu.addAction(self.arc_act)
+        draw_menu.addAction(self.dim_act)
+        
+        # View Menu
+        view_menu = menubar.addMenu("&View")
+        view_menu.addAction(self.pan_act)
+        view_menu.addSeparator()
+        view_menu.addAction(self.dock.toggleViewAction())
+
+    def create_custom_icon(self, kind):
+        pixmap = QPixmap(QSize(64, 64))
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        if not painter.isActive():
+            return QIcon()
+            
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        
+        pen = QPen(QColor("#ffffff"), 3)
+        painter.setPen(pen)
+        
+        if kind == "Line":
+            painter.drawLine(10, 54, 54, 10)
+        elif kind == "Rectangle":
+            painter.drawRect(12, 12, 40, 40)
+        elif kind == "Circle":
+            painter.drawEllipse(12, 12, 40, 40)
+        elif kind == "Select":
+            # Arrow
+            painter.drawLine(15, 15, 15, 45)
+            painter.drawLine(15, 15, 40, 30)
+            painter.drawLine(15, 45, 40, 30)
+        elif kind == "Pan":
+            # Hand shape skeleton
+            painter.drawEllipse(22, 10, 20, 20)
+            painter.drawLine(32, 30, 32, 50)
+        elif kind == "Delete":
+            painter.drawLine(15, 15, 49, 49)
+            painter.drawLine(49, 15, 15, 49)
+            painter.drawRect(15, 15, 34, 34)
+        elif kind == "New Project":
+            painter.drawRect(15, 10, 34, 44)
+            painter.drawLine(35, 10, 49, 24)
+        elif kind == "Dimension":
+            painter.drawLine(10, 50, 54, 10)
+            painter.drawLine(10, 45, 10, 55)
+            painter.drawLine(54, 5, 54, 15)
+            painter.drawText(20, 25, "1.0")
+        elif kind == "Save Project":
+            painter.drawRect(12, 12, 40, 40)
+            painter.drawRect(22, 12, 20, 15)
+        elif kind == "Load Project":
+            painter.drawRect(10, 20, 44, 34)
+            painter.drawLine(10, 20, 25, 10)
+            painter.drawLine(25, 10, 40, 20)
+        elif kind == "Home Screen":
+            painter.drawLine(10, 32, 32, 10)
+            painter.drawLine(32, 10, 54, 32)
+            painter.drawRect(18, 32, 28, 22)
+        elif kind == "Project Browser":
+            painter.drawRect(10, 10, 44, 44)
+            painter.drawLine(10, 20, 54, 20)
+            painter.drawLine(25, 20, 25, 54)
+        elif kind == "Ellipse":
+            painter.drawEllipse(10, 20, 44, 24)
+        elif kind == "Arc":
+            painter.drawArc(10, 10, 44, 44, 30*16, 120*16)
+        elif kind == "Polyline":
+            painter.drawLine(10, 50, 20, 10)
+            painter.drawLine(20, 10, 40, 40)
+            painter.drawLine(40, 40, 50, 20)
+        elif kind == "Zoom In":
+            painter.drawEllipse(15, 15, 30, 30)
+            painter.drawLine(40, 40, 55, 55)
+            painter.drawLine(30, 22, 30, 38)
+            painter.drawLine(22, 30, 38, 30)
+        elif kind == "Zoom Out":
+            painter.drawEllipse(15, 15, 30, 30)
+            painter.drawLine(40, 40, 55, 55)
+            painter.drawLine(22, 30, 38, 30)
+        elif kind == "Zoom Extents":
+            painter.drawEllipse(15, 15, 30, 30)
+            painter.drawRect(8, 8, 48, 48)
+        elif kind == "Grid":
+            for i in range(10, 60, 15):
+                painter.drawLine(10, i, 54, i)
+                painter.drawLine(i, 10, i, 54)
+        elif kind == "Group":
+            painter.drawRect(15, 15, 20, 20)
+            painter.drawRect(30, 30, 20, 20)
+            painter.setPen(QPen(QColor("#0078d4"), 1, Qt.PenStyle.DashLine))
+            painter.drawRect(12, 12, 40, 40)
+        elif kind == "Ungroup":
+            painter.setPen(QPen(QColor("#888"), 1, Qt.PenStyle.DashLine))
+            painter.drawRect(12, 12, 40, 40)
+            painter.setPen(QPen(QColor("#fff"), 2))
+            painter.drawRect(15, 15, 20, 20)
+            painter.drawRect(30, 30, 20, 20)
+        elif kind == "Layers":
+            painter.drawRect(10, 10, 30, 10)
+            painter.drawRect(15, 25, 30, 10)
+            painter.drawRect(20, 40, 30, 10)
+        elif kind == "Create Block":
+            painter.drawRect(10, 10, 30, 30)
+            painter.setPen(QPen(QColor("#0f0"), 2))
+            painter.drawText(QRectF(10, 10, 30, 30), Qt.AlignmentFlag.AlignCenter, "B")
+        elif kind == "Insert Block":
+            painter.drawRect(10, 10, 30, 30)
+            painter.setPen(QPen(QColor("#0ff"), 1))
+            painter.drawLine(10, 25, 40, 25)
+            painter.drawLine(25, 10, 25, 40)
+        elif kind == "Eraser":
+            # Draw eraser shape
+            painter.setBrush(QColor("#ff88aa"))
+            painter.setPen(QPen(QColor("#fff"), 2))
+            painter.drawRect(20, 15, 25, 18)
+            # Motion lines
+            painter.setPen(QPen(QColor("#888"), 1))
+            painter.drawLine(12, 40, 18, 34)
+            painter.drawLine(14, 44, 20, 38)
+            painter.drawLine(16, 48, 22, 42)
+            
+        painter.end()
+        return QIcon(pixmap)
+
+    def _connect_ribbon_btn(self, btn, action):
+        btn.clicked.connect(lambda checked=False, a=action: a.trigger())
+
+    def setup_ribbon_content(self):
+        # Tools with custom icons
+        icons = {
+            "Line": self.create_custom_icon("Line"),
+            "Rectangle": self.create_custom_icon("Rectangle"),
+            "Circle": self.create_custom_icon("Circle"),
+            "Select": self.create_custom_icon("Select"),
+            "Pan": self.create_custom_icon("Pan"),
+            "Delete": self.create_custom_icon("Delete"),
+            "New Project": self.create_custom_icon("New Project"),
+            "Save Project": self.create_custom_icon("Save Project"),
+            "Load Project": self.create_custom_icon("Load Project"),
+            "Home Screen": self.create_custom_icon("Home Screen"),
+            "Project Browser": self.create_custom_icon("Project Browser"),
+            "Polyline": self.create_custom_icon("Polyline"),
+            "Ellipse": self.create_custom_icon("Ellipse"),
+            "Arc": self.create_custom_icon("Arc"),
+            "Dimension": self.create_custom_icon("Dimension"),
+            "Zoom In": self.create_custom_icon("Zoom In"),
+            "Zoom Out": self.create_custom_icon("Zoom Out"),
+            "Zoom Extents": self.create_custom_icon("Zoom Extents"),
+            "Grid": self.create_custom_icon("Grid"),
+            "Group": self.create_custom_icon("Group"),
+            "Ungroup": self.create_custom_icon("Ungroup"),
+            "Layers": self.create_custom_icon("Layers"),
+            "Create Block": self.create_custom_icon("Create Block"),
+            "Insert Block": self.create_custom_icon("Insert Block"),
+            "Rect Array": self.create_custom_icon("Rect Array"),
+            "Polar Array": self.create_custom_icon("Polar Array"),
+            "Eraser": self.create_custom_icon("Eraser")
+        }
+
+        # Home Tab -> Draw Group
+        draw_grp = self.ribbon.home_tab.add_group("Draw")
+        draw_tools = [
+            ("Line", self.line_act),
+            ("Rectangle", self.rect_act),
+            ("Polyline", self.poly_act),
+            ("Circle", self.circle_act),
+            ("Ellipse", self.ellipse_act),
+            ("Arc", self.arc_act),
+            ("Dimension", self.dim_act)
+        ]
+        for name, act in draw_tools:
+            btn = self.ribbon.create_ribbon_button(name)
+            btn.setIcon(icons.get(name, QIcon()))
+            # btn.clicked.connect(lambda checked=False, a=act: a.trigger()) # Use a better connection
+            self._connect_ribbon_btn(btn, act)
+            draw_grp.addWidget(btn)
+            
+        # Home Tab -> Modify Group
+        modify_grp = self.ribbon.home_tab.add_group("Modify")
+        modify_tools = [
+            ("Select", self.select_act),
+            ("Pan", self.pan_act),
+            ("Delete", self.delete_act),
+            ("Eraser", self.eraser_act),
+            ("Group", self.group_act),
+            ("Ungroup", self.ungroup_act),
+            ("Rect Array", self.rect_array_act),
+            ("Polar Array", self.polar_array_act)
+        ]
+        for name, act in modify_tools:
+            btn = self.ribbon.create_ribbon_button(name)
+            btn.setIcon(icons.get(name, QIcon()))
+            self._connect_ribbon_btn(btn, act)
+            modify_grp.addWidget(btn)
+
+        # Home Tab -> Layers Group
+        layer_grp = self.ribbon.home_tab.add_group("Layers")
+        self.layer_combo = QComboBox()
+        self.update_layer_combo()
+        self.layer_combo.currentIndexChanged.connect(self.on_layer_combo_changed)
+        self.layer_combo.setStyleSheet("color: white; background: #333; padding: 5px; min-width: 100px;")
+        layer_grp.addWidget(self.layer_combo)
+        
+        layer_prop_btn = self.ribbon.create_ribbon_button("Layer Props")
+        layer_prop_btn.setIcon(icons.get("Layers", QIcon()))
+        layer_prop_btn.clicked.connect(self.layer_dock.show)
+        layer_grp.addWidget(layer_prop_btn)
+            
+        # Home Tab -> Blocks Group
+        blocks_grp = self.ribbon.home_tab.add_group("Blocks")
+        for name, act in [("Create Block", self.make_block_act), ("Insert Block", self.insert_block_act)]:
+            btn = self.ribbon.create_ribbon_button(name)
+            btn.setIcon(icons.get(name, QIcon()))
+            self._connect_ribbon_btn(btn, act)
+            blocks_grp.addWidget(btn)
+            
+        # Project Tab -> Manage Group
+        proj_manage = self.ribbon.project_tab.add_group("Manage")
+        for act in [self.home_act, self.new_act, self.save_act, self.save_as_act, self.load_act, self.sidebar_act]:
+            btn = self.ribbon.create_ribbon_button(act.text().replace("&", ""))
+            btn.setIcon(icons.get(act.text(), QIcon()))
+            btn.clicked.connect(lambda checked=False, a=act: a.trigger())
+            proj_manage.addWidget(btn)
+            
+        # Project Tab -> Units Group
+        units_grp = self.ribbon.project_tab.add_group("Units")
+        self.unit_combo = QComboBox()
+        self.unit_combo.addItems(["mm", "cm", "m", "inch", "ft"])
+        self.unit_combo.setCurrentText(self.project.unit)
+        self.unit_combo.currentTextChanged.connect(self.on_unit_changed)
+        self.unit_combo.setStyleSheet("color: white; background: #333; padding: 5px;")
+        units_grp.addWidget(QLabel("Project Units:"))
+        units_grp.addWidget(self.unit_combo)
+
+        # View Tab -> Zoom Group
+        zoom_grp = self.ribbon.view_tab.add_group("Zoom")
+        for name, act in [("Zoom In", self.zoom_in_act), ("Zoom Out", self.zoom_out_act), ("Zoom Extents", self.zoom_extents_act)]:
+            btn = self.ribbon.create_ribbon_button(name)
+            btn.setIcon(icons.get(name, QIcon()))
+            self._connect_ribbon_btn(btn, act)
+            zoom_grp.addWidget(btn)
+            
+        # View Tab -> Display Group
+        display_grp = self.ribbon.view_tab.add_group("Display")
+        
+        # Grid Button
+        grid_btn = self.ribbon.create_ribbon_button("Grid")
+        grid_btn.setCheckable(True)
+        grid_btn.setChecked(True)
+        grid_btn.setIcon(icons.get("Grid", QIcon()))
+        grid_btn.toggled.connect(self.grid_act.setChecked)
+        grid_btn.toggled.connect(self.canvas.toggle_grid_display)
+        display_grp.addWidget(grid_btn)
+        
+        # Snap Button
+        snap_btn = self.ribbon.create_ribbon_button("Snap")
+        snap_btn.setCheckable(True)
+        snap_btn.setChecked(self.snap_btn.isChecked())
+        snap_btn.toggled.connect(self.snap_btn.setChecked) # Sync with status bar
+        display_grp.addWidget(snap_btn)
+        
+        # Ortho Button
+        ortho_btn = self.ribbon.create_ribbon_button("Ortho")
+        ortho_btn.setCheckable(True)
+        ortho_btn.toggled.connect(self.ortho_btn.setChecked) # Sync with status bar
+        display_grp.addWidget(ortho_btn)
+        
+        # View Tab -> Windows Group
+        win_grp = self.ribbon.view_tab.add_group("Windows")
+        browser_btn = self.ribbon.create_ribbon_button("Show Browser")
+        browser_btn.setIcon(icons.get("Project Browser", QIcon()))
+        browser_btn.clicked.connect(self.sidebar_act.trigger)
+        win_grp.addWidget(browser_btn)
+
+    def setup_layer_dock(self):
+        self.layer_dock = QDockWidget("Layers", self)
+        self.layer_dock.setWidget(self.layer_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.layer_dock)
+        self.layer_dock.hide()
+
+    def update_layer_combo(self):
+        if not hasattr(self, "layer_combo"): return
+        self.layer_combo.blockSignals(True)
+        self.layer_combo.clear()
+        for layer in self.project.layers:
+            self.layer_combo.addItem(layer.name, layer.id)
+            if layer.id == self.project.active_layer_id:
+                self.layer_combo.setCurrentIndex(self.layer_combo.count() - 1)
+        self.layer_combo.blockSignals(False)
+
+    def on_layer_combo_changed(self, index):
+        if index < 0: return
+        layer_id = self.layer_combo.itemData(index)
+        self.project.active_layer_id = layer_id
+        
+        # Sync color to canvas
+        layer = next((l for l in self.project.layers if l.id == layer_id), None)
+        if layer:
+            self.canvas.set_active_color(layer.color)
+            
+        self.layer_panel.refresh()
+
+    def on_layer_config_changed(self):
+        self.update_layer_combo()
+        self.render_project()
+
+    def on_active_layer_changed(self, layer_id):
+        self.update_layer_combo()
+        layer = next((l for l in self.project.layers if l.id == layer_id), None)
+        if layer:
+            self.canvas.set_active_color(layer.color)
+
+    def group_selected(self):
+        items = self.canvas.scene.selectedItems()
+        if len(items) < 2:
+            self.statusBar().showMessage("Select at least 2 items to group", 3000)
+            return
+            
+        # 1. Identify unique top-level shapes in models
+        shapes_to_group = []
+        seen_ids = set()
+        
+        from app.models import Group
+        
+        for item in items:
+            sid = item.data(0)
+            gid = item.data(3)
+            
+            # Target ID is either the group ID (if item is in a group) or its own ID
+            target_id = gid if gid else sid
+            
+            if target_id and target_id not in seen_ids:
+                # Find the shape at the top level of the project
+                shape = next((s for s in self.project.shapes if s.id == target_id), None)
+                if shape:
+                    shapes_to_group.append(shape)
+                    seen_ids.add(target_id)
+        
+        if len(shapes_to_group) < 2:
+            self.statusBar().showMessage("Items are already in the same group or not enough top-level items selected", 3000)
+            return
+            
+        # 2. Remove identified shapes and create Group
+        for s in shapes_to_group:
+            self.project.shapes.remove(s)
+            
+        new_group = Group(members=shapes_to_group, layer_id=self.project.active_layer_id)
+        self.project.shapes.append(new_group)
+        
+        # 3. Re-render and Refresh Sidebar
+        self.render_project()
+        self.update_sidebar()
+        self.statusBar().showMessage(f"Grouped {len(shapes_to_group)} top-level items", 3000)
+
+    def on_make_block(self):
+        selected_items = self.canvas.scene.selectedItems()
+        if not selected_items:
+            self.statusBar().showMessage("Select objects to create a block", 3000)
+            return
+            
+        name, ok = QInputDialog.getText(self, "Create Block", "Enter Block Name:")
+        if not ok or not name:
+            return
+            
+        # 1. Determine bounding rect of items
+        rect = QRectF()
+        for item in selected_items:
+            rect = rect.united(item.sceneBoundingRect())
+        base_point = rect.center()
+        
+        # 2. Identify unique top-level shapes
+        shapes_to_block = []
+        seen_ids = set()
+        
+        from app.models import BlockDefinition, BlockReference
+        
+        for item in selected_items:
+            sid = item.data(0)
+            gid = item.data(3)
+            target_id = gid if gid else sid
+            
+            if target_id and target_id not in seen_ids:
+                shape = next((s for s in self.project.shapes if s.id == target_id), None)
+                if shape:
+                    shapes_to_block.append(shape)
+                    seen_ids.add(target_id)
+        
+        if not shapes_to_block:
+            return
+            
+        # 3. Create Definition
+        bd = BlockDefinition(name=name, base_x=base_point.x(), base_y=base_point.y(), shapes=shapes_to_block)
+        self.project.block_definitions.append(bd)
+        
+        # 4. Remove original shapes from Project
+        for s in shapes_to_block:
+            self.project.shapes.remove(s)
+            
+        # 5. Replace with Reference at the center
+        ref = BlockReference(block_id=bd.id, x=base_point.x(), y=base_point.y(), layer_id=self.project.active_layer_id)
+        self.project.shapes.append(ref)
+        
+        # 6. Refresh
+        self.render_project()
+        self.statusBar().showMessage(f"Block '{name}' created and placed", 3000)
+
+    def on_insert_block(self):
+        if not self.project.block_definitions:
+            self.statusBar().showMessage("No blocks defined in this project", 3000)
+            return
+            
+        # Select block
+        names = [bd.name for bd in self.project.block_definitions]
+        name, ok = QInputDialog.getItem(self, "Insert Block", "Select Block:", names, 0, False)
+        if ok and name:
+            bd = next((d for d in self.project.block_definitions if d.name == name), None)
+            if bd:
+                # Enter "insert mode" on canvas
+                self.canvas.set_tool("insert_block", block_id=bd.id, layer_id=self.project.active_layer_id)
+                self.statusBar().showMessage(f"Click to place block: {name}", 3000)
+
+    def on_rectangular_array(self):
+        selected_items = self.canvas.scene.selectedItems()
+        if not selected_items:
+            self.statusBar().showMessage("Select objects for array", 3000)
+            return
+            
+        dlg = ArrayDialog(self, is_polar=False)
+        if dlg.exec():
+            vals = dlg.get_values()
+            
+            # Identify unique model shapes to clone
+            base_shapes = self._get_selected_model_shapes(selected_items)
+            if not base_shapes: return
+            
+            for r in range(vals["rows"]):
+                for c in range(vals["cols"]):
+                    if r == 0 and c == 0: continue # Skip original (we keep it)
+                    
+                    dx = c * vals["col_spacing"]
+                    dy = r * vals["row_spacing"]
+                    
+                    for shape in base_shapes:
+                        cloned = shape.clone()
+                        self._apply_offset(cloned, dx, dy)
+                        self.project.shapes.append(cloned)
+            
+            self.render_project()
+            self.statusBar().showMessage(f"Created {vals['rows'] * vals['cols']} item array", 3000)
+
+    def on_polar_array(self):
+        selected_items = self.canvas.scene.selectedItems()
+        if not selected_items:
+            self.statusBar().showMessage("Select objects for array", 3000)
+            return
+            
+        dlg = ArrayDialog(self, is_polar=True)
+        # Default center at origin (0,0) 
+        dlg.center_x.setValue(0)
+        dlg.center_y.setValue(0)
+        
+        if dlg.exec():
+            vals = dlg.get_values()
+            base_shapes = self._get_selected_model_shapes(selected_items)
+            if not base_shapes: return
+            
+            cx, cy = vals["center_x"], vals["center_y"]
+            count = vals["count"]
+            radius = vals["radius"]
+            step_angle = vals["total_angle"] / count
+            
+            # Move original shape(s) to radius position (angle 0)
+            for shape in base_shapes:
+                # Calculate offset from center to radius position
+                orig_x = getattr(shape, 'cx', getattr(shape, 'x', None))
+                orig_y = getattr(shape, 'cy', getattr(shape, 'y', None))
+                if orig_x is not None and orig_y is not None:
+                    dx = (cx + radius) - orig_x
+                    dy = cy - orig_y
+                    self._apply_offset(shape, dx, dy)
+            
+            # Create copies at angular intervals
+            for i in range(1, count):
+                angle_deg = i * step_angle
+                angle_rad = math.radians(angle_deg)
+                
+                # Position at radius from center
+                target_x = cx + radius * math.cos(angle_rad)
+                target_y = cy + radius * math.sin(angle_rad)
+                
+                for shape in base_shapes:
+                    cloned = shape.clone()
+                    # Get original position (which is now at radius, angle 0)
+                    orig_x = getattr(cloned, 'cx', getattr(cloned, 'x', None))
+                    orig_y = getattr(cloned, 'cy', getattr(cloned, 'y', None))
+                    if orig_x is not None and orig_y is not None:
+                        dx = target_x - orig_x
+                        dy = target_y - orig_y
+                        self._apply_offset(cloned, dx, dy)
+                    self.project.shapes.append(cloned)
+                    
+            self.render_project()
+            self.update_sidebar()
+            self.statusBar().showMessage(f"Created {count} item polar array", 3000)
+
+    def _get_selected_model_shapes(self, selected_items):
+        seen_ids = set()
+        shapes = []
+        for item in selected_items:
+            sid = item.data(0)
+            gid = item.data(3)
+            target_id = gid if gid else sid
+            
+            if target_id and target_id not in seen_ids:
+                shape = next((s for s in self.project.shapes if s.id == target_id), None)
+                if shape:
+                    shapes.append(shape)
+                    seen_ids.add(target_id)
+        return shapes
+
+    def _apply_offset(self, shape, dx, dy):
+        from app.models import Line, Rectangle, Circle, Ellipse, Arc, Polyline, DimensionLine, BlockReference, Group
+        if isinstance(shape, Line):
+            shape.x1 += dx; shape.y1 += dy; shape.x2 += dx; shape.y2 += dy
+        elif isinstance(shape, (Rectangle, BlockReference)):
+            shape.x += dx; shape.y += dy
+        elif isinstance(shape, (Circle, Ellipse, Arc)):
+            shape.cx += dx; shape.cy += dy
+        elif isinstance(shape, Polyline):
+            shape.points = [[p[0]+dx, p[1]+dy] for p in shape.points]
+        elif isinstance(shape, DimensionLine):
+             shape.x1 += dx; shape.y1 += dy; shape.x2 += dx; shape.y2 += dy
+        elif isinstance(shape, Group):
+            for m in shape.members:
+                self._apply_offset(m, dx, dy)
+
+    def _apply_polar_transform(self, shape, cx, cy, angle_deg):
+        # Rotate point (x, y) around (cx, cy)
+        def rotate_pt(x, y, angle_d):
+            rad = math.radians(angle_d)
+            nx = cx + (x - cx) * math.cos(rad) - (y - cy) * math.sin(rad)
+            ny = cy + (x - cx) * math.sin(rad) + (y - cy) * math.cos(rad)
+            return nx, ny
+
+        from app.models import Line, Rectangle, Circle, Ellipse, Arc, Polyline, DimensionLine, BlockReference, Group
+        if isinstance(shape, Line):
+            shape.x1, shape.y1 = rotate_pt(shape.x1, shape.y1, angle_deg)
+            shape.x2, shape.y2 = rotate_pt(shape.x2, shape.y2, angle_deg)
+        elif isinstance(shape, (Rectangle, BlockReference)):
+            shape.x, shape.y = rotate_pt(shape.x, shape.y, angle_deg)
+            if hasattr(shape, "rotation"):
+                 shape.rotation += angle_deg
+        elif isinstance(shape, (Circle, Ellipse, Arc)):
+            shape.cx, shape.cy = rotate_pt(shape.cx, shape.cy, angle_deg)
+            if isinstance(shape, (Ellipse, Arc)):
+                # Note: True polar array usually rotates the object too
+                # For now just position, maybe rotation if model supports it
+                pass
+        elif isinstance(shape, Polyline):
+            new_pts = []
+            for p in shape.points:
+                new_pts.append(list(rotate_pt(p[0], p[1], angle_deg)))
+            shape.points = new_pts
+        elif isinstance(shape, Group):
+            for m in shape.members:
+                self._apply_polar_transform(m, cx, cy, angle_deg)
+
+    def ungroup_selected(self):
+        items = self.canvas.scene.selectedItems()
+        ungrouped_count = 0
+        for item in items:
+            sid = item.data(0)
+            shape = next((s for s in self.project.shapes if s.id == sid), None)
+            from app.models import Group
+            if isinstance(shape, Group):
+                # Move members back to top level
+                for member in shape.members:
+                    self.project.shapes.append(member)
+                self.project.shapes.remove(shape)
+                ungrouped_count += 1
+        
+        if ungrouped_count > 0:
+            self.render_project()
+            self.statusBar().showMessage(f"Ungrouped {ungrouped_count} groups", 3000)
+
+    def setup_status_bar(self):
+        self.status_bar = QStatusBar(self)
+        self.setStatusBar(self.status_bar)
+        
+        self.coord_label = QLabel("X: 0, Y: 0")
+        self.status_bar.addPermanentWidget(self.coord_label)
+        
+        self.snap_btn = QPushButton("SNAP ON")
+        self.snap_btn.setCheckable(True)
+        self.snap_btn.setChecked(True)
+        self.snap_btn.toggled.connect(self.toggle_snap)
+        self.status_bar.addPermanentWidget(self.snap_btn)
+
+        self.ortho_btn = QPushButton("ORTHO OFF")
+        self.ortho_btn.setCheckable(True)
+        self.ortho_btn.toggled.connect(self.toggle_ortho)
+        self.status_bar.addPermanentWidget(self.ortho_btn)
+
+    def setup_command_line(self):
+        cmd_widget = QWidget()
+        cmd_layout = QHBoxLayout(cmd_widget)
+        cmd_layout.setContentsMargins(5, 5, 5, 5)
+        
+        self.cmd_input = QLineEdit()
+        self.cmd_input.setPlaceholderText("Type a command (LINE, RECT, CIRCLE, SELECT, DELETE)...")
+        self.cmd_input.returnPressed.connect(self.process_command)
+        
+        cmd_layout.addWidget(QLabel("Command:"))
+        cmd_layout.addWidget(self.cmd_input)
+        self.editor_layout.addWidget(cmd_widget)
+
+    def process_command(self):
+        cmd = self.cmd_input.text().upper().strip()
+        self.cmd_input.clear()
+        
+        if cmd == "LINE":
+            self.line_act.trigger()
+        elif cmd == "RECT":
+            self.rect_act.trigger()
+        elif cmd == "CIRCLE":
+            self.circle_act.trigger()
+        elif cmd in ["SELECT", "SEL"]:
+            self.select_act.trigger()
+        elif cmd == "PAN":
+            self.pan_act.trigger()
+        elif cmd == "DELETE":
+            self.delete_act.trigger()
+        elif cmd == "ORTHO":
+            self.ortho_btn.toggle()
+        elif cmd == "SNAP":
+            self.snap_btn.toggle()
+        elif cmd == "HOME":
+            self.show_home()
+        elif cmd in ["DIM", "DIMENSION"]:
+            self.dim_act.trigger()
+        else:
+            self.statusBar().showMessage(f"Unknown command: {cmd}", 3000)
+
+    def delete_selected(self):
+        selected = self.canvas.scene.selectedItems()
+        if not selected:
+            # If nothing on canvas, check sidebar selection
+            sidebar_selected = self.list_widget.selectedItems()
+            if sidebar_selected:
+                shape_id = sidebar_selected[0].data(Qt.ItemDataRole.UserRole)
+                # Find the item on canvas
+                for item in self.canvas.scene.items():
+                    if item.data(0) == shape_id:
+                        selected = [item]
+                        break
+            
+        if not selected:
+            self.statusBar().showMessage("No item selected to delete", 3000)
+            return
+            
+        for item in selected:
+            shape_id = item.data(0)
+            if shape_id:
+                self.project.shapes = [s for s in self.project.shapes if s.id != shape_id]
+            self.canvas.scene.removeItem(item)
+            
+        self.update_sidebar()
+        self.props_panel.clear_properties()
+        self.statusBar().showMessage(f"Deleted {len(selected)} item(s)", 2000)
+    
+    def on_shape_deleted(self, shape_id):
+        """Handle shape deletion from eraser tool."""
+        # Remove from project
+        self.project.shapes = [s for s in self.project.shapes if s.id != shape_id]
+        
+        # Re-render canvas
+        self.render_project()
+        self.update_sidebar()
+        self.props_panel.clear_properties()
+        self.statusBar().showMessage("Shape erased", 1000)
+            
+    def update_coords(self, pos):
+        self.coord_label.setText(f"X: {pos.x():.2f} {self.project.unit}, Y: {pos.y():.2f} {self.project.unit}")
+
+    def on_unit_changed(self, unit):
+        self.project.unit = unit
+        self.statusBar().showMessage(f"Units changed to {unit}", 3000)
+        # Refresh sidebar to update labels if needed
+        self.props_panel.refresh_selection(self.canvas.scene.selectedItems())
+        # Update dimension items on canvas
+        for item in self.canvas.scene.items():
+            if isinstance(item, DimensionItem):
+                item.set_unit(unit)
+        self.canvas.viewport().update()
+
+
+    def toggle_ortho(self, enabled):
+        self.canvas.toggle_ortho(enabled)
+        self.ortho_btn.setText("ORTHO ON" if enabled else "ORTHO OFF")
+
+    def toggle_snap(self, enabled):
+        self.canvas.osnap_enabled = enabled
+        self.snap_btn.setText("SNAP ON" if enabled else "SNAP OFF")
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.select_act.trigger()
+        super().keyPressEvent(event)
+
+    def show_home(self, checked=False):
+        self.home_screen.refresh_recent_projects()
+        # Enable resume if there's any work on canvas or a project name set
+        has_session = len(self.project.shapes) > 0 or self.project.name != "Untitled Project"
+        self.home_screen.set_resume_available(has_session)
+        self.stack.setCurrentIndex(0)
+
+    def delete_project_record(self, path):
+        reply = QMessageBox.question(self, 'Delete Project', 
+                                    f"Are you sure you want to remove '{os.path.basename(path)}' from recent projects?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            self.db.delete_project(path)
+            self.home_screen.refresh_recent_projects()
+
+    def show_editor(self, checked=False):
+        self.stack.setCurrentIndex(1)
+
+    def setup_sidebar(self):
+        self.dock = QDockWidget("Project Browser", self)
+        self.dock_content = QWidget()
+        self.dock_layout = QVBoxLayout(self.dock_content)
+        
+        self.list_widget = QListWidget()
+        self.dock_layout.addWidget(self.list_widget, 1)
+        
+        # Add Properties Panel to Sidebar
+        self.dock_layout.addWidget(self.props_panel, 1)
+        
+        self.dock.setWidget(self.dock_content)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        self.update_sidebar()
+
+    def update_sidebar(self):
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        
+        # Project header
+        header = QListWidgetItem(f"PROJECT: {self.project.name}")
+        header.setFlags(header.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        header.setBackground(QColor("#333"))
+        self.list_widget.addItem(header)
+        
+        # Shapes
+        for i, shape in enumerate(self.project.shapes):
+            if shape.type == "block_ref":
+                bd = next((d for d in self.project.block_definitions if d.id == shape.block_id), None)
+                label = bd.name if bd else "Block Ref"
+                item_text = f"Block: {label} [{i+1}]"
+            elif shape.type == "group":
+                item_text = f"Group {i+1}"
+            else:
+                item_text = f"{shape.type.capitalize()} {i+1}"
+                
+            item = QListWidgetItem(item_text)
+            item.setData(Qt.ItemDataRole.UserRole, shape.id)
+            self.list_widget.addItem(item)
+            
+        self.list_widget.blockSignals(False)
+
+    def on_sidebar_selection_changed(self):
+        selected_items = self.list_widget.selectedItems()
+        if not selected_items:
+            return
+            
+        shape_id = selected_items[0].data(Qt.ItemDataRole.UserRole)
+        if not shape_id: # Header selected
+            return
+
+        self.canvas.scene.blockSignals(True)
+        self.canvas.scene.clearSelection()
+        
+        for item in self.canvas.scene.items():
+            # Match either unique ID (data 0) OR Parent ID (data 3)
+            # This ensures selecting a Block/Group in sidebar selects all its items on canvas
+            if item.data(0) == shape_id or item.data(3) == shape_id:
+                item.setSelected(True)
+        self.canvas.scene.blockSignals(False)
+        # Manually trigger properties panel since we blocked signals
+        self.props_panel.refresh_selection(self.canvas.scene.selectedItems())
+
+    def on_canvas_selection_changed(self, items):
+        # Update Properties Panel
+        self.props_panel.refresh_selection(items)
+        
+        # Update Sidebar Selection
+        if not items:
+            self.list_widget.blockSignals(True)
+            self.list_widget.clearSelection()
+            self.list_widget.blockSignals(False)
+            return
+
+        item = items[0]
+        shape_id = item.data(0)
+        
+        self.list_widget.blockSignals(True)
+        for i in range(self.list_widget.count()):
+            list_item = self.list_widget.item(i)
+            if list_item.data(Qt.ItemDataRole.UserRole) == shape_id:
+                list_item.setSelected(True)
+                self.list_widget.scrollToItem(list_item)
+                break
+        self.list_widget.blockSignals(False)
+
+    def on_shape_added(self, item):
+        from app.models import BlockReference
+        if isinstance(item, BlockReference):
+            shape = item
+            # ID is already set or will be generated in models
+            self.project.shapes.append(shape)
+            self.render_project()
+            return
+
+        tool = item.data(1)
+        if isinstance(item, QGraphicsLineItem):
+            line = item.line()
+            shape = Line(x1=line.x1(), y1=line.y1(), x2=line.x2(), y2=line.y2())
+        elif isinstance(item, QGraphicsRectItem):
+            rect = item.rect()
+            shape = Rectangle(x=rect.x(), y=rect.y(), width=rect.width(), height=rect.height())
+        elif isinstance(item, QGraphicsEllipseItem):
+            rect = item.rect()
+            if tool == "circle":
+                shape = Circle(cx=rect.center().x(), cy=rect.center().y(), radius=rect.width()/2)
+            elif tool == "ellipse":
+                shape = Ellipse(cx=rect.center().x(), cy=rect.center().y(), rx=rect.width()/2, ry=rect.height()/2)
+            elif tool == "arc":
+                shape = Arc(cx=rect.center().x(), cy=rect.center().y(), radius=rect.width()/2,
+                          start_angle=item.startAngle()/16.0, span_angle=item.spanAngle()/16.0)
+            else: # Fallback
+                shape = Circle(cx=rect.center().x(), cy=rect.center().y(), radius=rect.width()/2)
+        elif isinstance(item, QGraphicsPathItem):
+            if tool == "arc":
+                data = item.data(2)
+                if data:
+                    shape = Arc(cx=data['cx'], cy=data['cy'], radius=data['radius'],
+                                start_angle=data['start_angle'], span_angle=data['span_angle'])
+                else:
+                    shape = Arc()
+            else:
+                path = item.path()
+                points = []
+                for i in range(path.elementCount()):
+                    el = path.elementAt(i)
+                    points.append((el.x, el.y))
+                shape = Polyline(points=points)
+        elif isinstance(item, DimensionItem):
+            shape = DimensionLine(x1=item.p1.x(), y1=item.p1.y(), x2=item.p2.x(), y2=item.p2.y(), offset=item.offset)
+        else:
+            return
+        
+        shape.id = str(uuid.uuid4())
+        shape.layer_id = self.project.active_layer_id
+        self.project.shapes.append(shape)
+        # Store shape ID in QGraphicsItem for parametric retrieval
+        item.setData(0, shape.id)
+        item.setData(1, shape.type) # Ensure type is stored
+        
+        self.update_sidebar()
+
+    def new_project(self, checked=False):
+        name, ok = QInputDialog.getText(self, "New Project", "Enter Project Name:")
+        if ok and name:
+            self.project = Project(name=name)
+            self.layer_panel.set_project(self.project)
+            self.update_layer_combo()
+            
+            # Sync default color
+            self.canvas.set_active_color("#ffffff")
+            
+            self.canvas.scene.clear()
+            self.update_sidebar()
+            self.show_editor()
+
+    def save_project(self, checked=False):
+        if self.current_project_path:
+            self._save_to_path(self.current_project_path)
+        else:
+            self.save_project_as()
+
+    def save_project_as(self, checked=False):
+        # Suggest project name as filename
+        default_filename = f"{self.project.name}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project As", default_filename, "Project Files (*.json)")
+        if path:
+            self._save_to_path(path)
+
+    def _save_to_path(self, path):
+        try:
+            print(f"[DEBUG] Starting save to: {path}")
+            print(f"[DEBUG] Project has {len(self.project.shapes)} shapes")
+            print(f"[DEBUG] Project has {len(self.project.block_definitions)} block definitions")
+            
+            # Create Backup
+            if os.path.exists(path):
+                bak_path = path + ".bak"
+                import shutil
+                shutil.copy2(path, bak_path)
+                print(f"[DEBUG] Created backup at: {bak_path}")
+            
+            project_data = self.project.to_dict()
+            print(f"[DEBUG] Serialized project data. Keys: {list(project_data.keys())}")
+            print(f"[DEBUG] Serialized {len(project_data.get('shapes', []))} shapes")
+            
+            json_content = json.dumps(project_data, indent=4)
+            print(f"[DEBUG] JSON content length: {len(json_content)} characters")
+            
+            with open(path, 'w') as f:
+                f.write(json_content)
+            print(f"[DEBUG] Successfully wrote to file")
+                
+            # Generate Thumbnail
+            try:
+                # Calculate scene bounding rect or use a default size
+                rect = self.canvas.scene.itemsBoundingRect()
+                if rect.isEmpty():
+                    rect = QRectF(0, 0, 100, 100)
+                
+                # Create a pixmap for the thumbnail
+                thumb_size = QSize(200, 150)
+                pixmap = QPixmap(thumb_size)
+                pixmap.fill(QColor("#1e1e1e"))
+                
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                # Render scene to fit thumb_size
+                self.canvas.scene.render(painter, QRectF(pixmap.rect()), rect)
+                painter.end()
+                
+                pixmap.save(path + ".png")
+            except Exception as e:
+                print(f"Thumbnail generation failed: {e}")
+
+            self.current_project_path = path
+            self.db.add_or_update_project(self.project.name, path, content=json_content)
+            self.statusBar().showMessage(f"Project saved to {os.path.basename(path)} (Backup & Preview updated)", 3000)
+            self.home_screen.refresh_recent_projects()
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", f"Could not save project: {str(e)}")
+
+    def load_project(self, checked=False):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Project", "", "Project Files (*.json)")
+        if path:
+            self.load_project_by_path(path)
+
+    def load_project_by_path(self, path):
+        print(f"[DEBUG] Loading project from: {path}")
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Error", f"File not found: {path}")
+
+            self.db.delete_project(path)
+            self.home_screen.refresh_recent_projects()
+            return
+            
+        with open(path, 'r') as f:
+            data = json.load(f)
+            print(f"[DEBUG] Loaded JSON with {len(data.get('shapes', []))} shapes")
+            print(f"[DEBUG] Loaded JSON with {len(data.get('block_definitions', []))} block definitions")
+            
+            self.project = Project.from_dict(data)
+            print(f"[DEBUG] Deserialized project: {self.project.name}")
+            print(f"[DEBUG] Project now has {len(self.project.shapes)} shapes")
+            
+            self.layer_panel.set_project(self.project)
+            self.update_layer_combo()
+            
+            # Sync active layer color to canvas
+            active_layer = next((l for l in self.project.layers if l.id == self.project.active_layer_id), None)
+            if active_layer:
+                self.canvas.set_active_color(active_layer.color)
+                
+            self.current_project_path = path
+            
+            # Update Unit UI
+            if hasattr(self, 'unit_combo'):
+                self.unit_combo.setCurrentText(self.project.unit)
+                
+            self.render_project()
+            print(f"[DEBUG] Rendered {len(self.canvas.scene.items())} items on canvas")
+        self.db.add_or_update_project(self.project.name, path)
+        self.statusBar().showMessage(f"Project loaded from {path}", 3000)
+        self.update_sidebar()
+        self.show_editor()
+
+    def render_project(self):
+        self.canvas.scene.clear()
+        
+        def render_shape(shape, parent_group=None, selectable=True):
+            # Check layer visibility
+            layer = next((l for l in self.project.layers if l.id == shape.layer_id), None)
+            if not layer: # Fallback to default layer if ID invalid
+                layer = next((l for l in self.project.layers if l.id == "0"), None)
+            
+            if layer and not layer.visible:
+                return None
+
+            item = None
+            pen = QPen(QColor(layer.color if layer else "#ffffff"), 2)
+            
+            from app.models import Group
+            if isinstance(shape, Group):
+                group_item = QGraphicsItemGroup()
+                for member in shape.members:
+                    # Individual members within a group shouldn't be selectable
+                    child_item = render_shape(member, shape, selectable=False)
+                    if child_item:
+                        group_item.addToGroup(child_item)
+                
+                item = group_item
+
+            if isinstance(shape, Line):
+                item = QGraphicsLineItem(shape.x1, shape.y1, shape.x2, shape.y2)
+            elif isinstance(shape, Rectangle):
+                item = QGraphicsRectItem(shape.x, shape.y, shape.width, shape.height)
+            elif isinstance(shape, Circle):
+                item = QGraphicsEllipseItem(shape.cx - shape.radius, shape.cy - shape.radius, shape.radius * 2, shape.radius * 2)
+            elif isinstance(shape, Ellipse):
+                item = QGraphicsEllipseItem(shape.cx - shape.rx, shape.cy - shape.ry, shape.rx * 2, shape.ry * 2)
+            elif isinstance(shape, Arc):
+                item = QGraphicsEllipseItem(shape.cx - shape.radius, shape.cy - shape.radius, shape.radius * 2, shape.radius * 2)
+                item.setStartAngle(shape.start_angle * 16.0)
+                item.setSpanAngle(shape.span_angle * 16.0)
+            elif isinstance(shape, Polyline):
+                path = QPainterPath()
+                if shape.points:
+                    path.moveTo(QPointF(shape.points[0][0], shape.points[0][1]))
+                    for p in shape.points[1:]:
+                        path.lineTo(p[0], p[1])
+                item = QGraphicsPathItem(path)
+            elif isinstance(shape, DimensionLine):
+                item = DimensionItem(QPointF(shape.x1, shape.y1), QPointF(shape.x2, shape.y2), self.project.unit, offset=shape.offset)
+            elif hasattr(shape, "type") and shape.type == "block_ref":
+                # Render Block Reference
+                from app.models import BlockReference
+                if isinstance(shape, BlockReference):
+                    # Find definition
+                    bd = next((d for d in self.project.block_definitions if d.id == shape.block_id), None)
+                    if bd:
+                        group_item = QGraphicsItemGroup()
+                        for member in bd.shapes:
+                            # Render child relative to block base point, not selectable
+                            m_item = render_shape(member, selectable=False)
+                            if m_item:
+                                # First, move item relative to block base point
+                                m_item.moveBy(-bd.base_x, -bd.base_y)
+                                group_item.addToGroup(m_item)
+                        
+                        # Apply Block Transformations
+                        group_item.setPos(shape.x, shape.y)
+                        group_item.setRotation(shape.rotation)
+                        
+                        t = QTransform()
+                        t.scale(shape.scale_x, shape.scale_y)
+                        group_item.setTransform(t)
+                        
+                        item = group_item
+            
+            if item:
+                if not isinstance(item, QGraphicsItemGroup):
+                    item.setPen(pen)
+                item.setData(0, shape.id)
+                item.setData(1, shape.type)
+                item.setData(4, shape.layer_id)
+                
+                # Locked layer check
+                is_locked = layer.locked if layer else False
+                item.setFlag(item.GraphicsItemFlag.ItemIsSelectable, selectable)
+                item.setFlag(item.GraphicsItemFlag.ItemIsMovable, selectable and not is_locked)
+                
+                self.canvas.scene.addItem(item)
+                return item
+            return None
+
+        for shape in self.project.shapes:
+            render_shape(shape)
+            
+        self.update_sidebar()
+        self.canvas.viewport().update()
+
+    def on_property_changed(self, key, value):
+        selected = self.canvas.scene.selectedItems()
+        if not selected:
+            return
+            
+        item = selected[0]
+        # Resolve target ID: Parent ID (data 3) takes precedence for Blocks/Groups
+        parent_id = item.data(3)
+        shape_id = parent_id if parent_id else item.data(0)
+        
+        # Find model shape
+        shape = next((s for s in self.project.shapes if s.id == shape_id), None)
+        if not shape:
+            return
+
+        # Update model
+        if hasattr(shape, key):
+            setattr(shape, key, value)
+            if key == "layer_id" or shape.type == "block_ref":
+                self.render_project()
+                return
+            
+        # Update canvas item
+        if isinstance(item, QGraphicsLineItem):
+            l = item.line()
+            p1, p2 = l.p1(), l.p2()
+            if key == 'x1': p1.setX(value)
+            elif key == 'y1': p1.setY(value)
+            elif key == 'x2': p2.setX(value)
+            elif key == 'y2': p2.setY(value)
+            l.setP1(p1)
+            l.setP2(p2)
+            item.setLine(l)
+        elif isinstance(item, QGraphicsRectItem):
+            r = item.rect()
+            if key == 'x': r.moveLeft(value)
+            elif key == 'y': r.moveTop(value)
+            elif key == 'width': r.setWidth(value)
+            elif key == 'height': r.setHeight(value)
+            item.setRect(r)
+        elif isinstance(item, QGraphicsEllipseItem):
+            r = item.rect()
+            c = r.center()
+            if key == 'cx': c.setX(value)
+            elif key == 'cy': c.setY(value)
+            elif key == 'radius':
+                r.setWidth(value * 2)
+                r.setHeight(value * 2)
+            elif key == 'rx':
+                r.setWidth(value * 2)
+            elif key == 'ry':
+                r.setHeight(value * 2)
+            elif key == 'start_angle':
+                item.setStartAngle(value * 16)
+            elif key == 'span_angle':
+                item.setSpanAngle(value * 16)
+            
+            if key in ['cx', 'cy', 'radius', 'rx', 'ry']:
+                r.moveCenter(c)
+                item.setRect(r)
+        elif isinstance(item, QGraphicsPathItem):
+            stype = item.data(1)
+            if stype == "arc":
+                # Get current arc data
+                data = item.data(2)
+                if not data: return
+                
+                # Update data
+                if key == 'cx': data['cx'] = value
+                elif key == 'cy': data['cy'] = value
+                elif key == 'radius': data['radius'] = value
+                elif key == 'start_angle': data['start_angle'] = value
+                elif key == 'span_angle': data['span_angle'] = value
+                
+                # Update path
+                path = QPainterPath()
+                rect = QRectF(data['cx'] - data['radius'], data['cy'] - data['radius'], 
+                               data['radius'] * 2, data['radius'] * 2)
+                path.arcMoveTo(rect, data['start_angle'])
+                path.arcTo(rect, data['start_angle'], data['span_angle'])
+                item.setPath(path)
+                item.setData(2, data)
+            
+        self.canvas.viewport().update()

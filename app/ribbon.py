@@ -1,0 +1,93 @@
+from PySide6.QtWidgets import (QTabWidget, QWidget, QHBoxLayout, QToolButton, 
+                             QSizePolicy, QVBoxLayout, QLabel)
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QIcon
+
+class RibbonTab(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.layout = QHBoxLayout(self)
+        self.layout.setContentsMargins(2, 2, 2, 2)
+        self.layout.setSpacing(3)
+        self.layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def add_group(self, label):
+        group_widget = QWidget()
+        group_layout = QVBoxLayout(group_widget)
+        group_layout.setContentsMargins(0, 0, 0, 0)
+        group_layout.setSpacing(2)
+        
+        buttons_layout = QHBoxLayout()
+        buttons_layout.setSpacing(5)
+        
+        group_layout.addLayout(buttons_layout)
+        
+        group_label = QLabel(label)
+        group_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        group_label.setStyleSheet("font-size: 10px; color: #888;")
+        group_layout.addWidget(group_label)
+        
+        self.layout.addWidget(group_widget)
+        
+        # Vertical separator
+        separator = QWidget()
+        separator.setFixedWidth(1)
+        separator.setStyleSheet("background-color: #444;")
+        self.layout.addWidget(separator)
+        
+        return buttons_layout
+
+class RibbonWidget(QTabWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(120)
+        self.setStyleSheet("""
+            QTabWidget::pane { border-top: 1px solid #333; background: #2b2b2b; }
+            QTabBar::tab { 
+                background: #333; color: #aaa; padding: 8px 25px; 
+                border: 1px solid #444; border-bottom: none;
+                border-top-left-radius: 4px; border-top-right-radius: 4px;
+                margin-right: 2px;
+            }
+            QTabBar::tab:selected { background: #2b2b2b; color: #fff; border-bottom: 2px solid #0078d4; }
+            QTabBar::tab:hover { background: #444; }
+        """)
+        
+        self.setup_tabs()
+
+    def setup_tabs(self):
+        # Home Tab
+        self.home_tab = RibbonTab()
+        self.addTab(self.home_tab, "Home")
+        
+        # View Tab
+        self.view_tab = RibbonTab()
+        self.addTab(self.view_tab, "View")
+        
+        # Project Tab
+        self.project_tab = RibbonTab()
+        self.addTab(self.project_tab, "Project")
+
+    def create_ribbon_button(self, name, icon_char=None):
+        button = QToolButton()
+        button.setText(name)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        button.setIconSize(QSize(24, 24))
+        button.setFixedSize(58, 80)
+        
+        # We can use QStyle or unicode for placeholders if icons missing
+        if icon_char:
+            # We'll handle icons in main window for now
+            pass
+
+        button.setStyleSheet("""
+            QToolButton { 
+                border: 1px solid transparent; background: transparent; 
+                padding: 8px; color: #ddd; font-size: 10px;
+            }
+            QToolButton:hover { background: #444; border: 1px solid #555; border-radius: 4px; }
+            QToolButton:pressed { background: #555; }
+            QToolButton:checked { background: #0078d4; color: white; }
+        """)
+        return button
