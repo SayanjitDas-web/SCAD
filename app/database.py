@@ -45,5 +45,20 @@ class Database:
             return cursor.fetchall()
 
     def delete_project(self, path):
+        # Delete files from disk
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            
+            bak_path = path + ".bak"
+            if os.path.exists(bak_path):
+                os.remove(bak_path)
+                
+            png_path = path + ".png"
+            if os.path.exists(png_path):
+                os.remove(png_path)
+        except Exception as e:
+            print(f"Error deleting files: {e}")
+
         with sqlite3.connect(self.db_name) as conn:
             conn.execute("DELETE FROM projects WHERE path = ?", (path,))

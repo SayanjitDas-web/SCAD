@@ -8,7 +8,8 @@ from PySide6.QtWidgets import (QMainWindow, QToolBar, QStatusBar, QVBoxLayout,
                              QMessageBox, QInputDialog, QGraphicsLineItem, 
                              QGraphicsRectItem, QGraphicsEllipseItem, QGraphicsPathItem, QLineEdit,
                              QLabel, QHBoxLayout, QPushButton, QStackedWidget, QStyle, QComboBox,
-                             QGraphicsItemGroup, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox)
+                             QGraphicsItemGroup, QDialog, QFormLayout, QSpinBox, QDoubleSpinBox,
+                             QMenu, QWidgetAction, QCheckBox)
 from PySide6.QtGui import QAction, QIcon, QPen, QFont, QPainter, QColor, QPixmap, QPainterPath, QTransform
 from PySide6.QtCore import Qt, QSize, QPointF, QRectF
 import qdarkstyle
@@ -20,6 +21,10 @@ from app.database import Database
 from app.home_screen import HomeScreen
 from app.properties_panel import PropertiesPanel
 from app.layer_panel import LayerPanel
+from app.undo_redo import (UndoStack, AddShapeCommand, DeleteShapesCommand,
+                           ModifyShapeCommand, GroupShapesCommand, UngroupShapesCommand,
+                           ReplaceShapesCommand)
+from app.snap_engine import SnapType, SNAP_LABELS
 
 class ArrayDialog(QDialog):
     def __init__(self, parent=None, is_polar=False):
@@ -132,6 +137,10 @@ class MainWindow(QMainWindow):
         self.project = Project(name="Untitled Project")
         self.current_project_path = None
         
+        # Undo/Redo Stack
+        self.undo_stack = UndoStack(self)
+        self.undo_stack.index_changed.connect(self._update_undo_redo_state)
+        
         # Properties Panel
         self.props_panel = PropertiesPanel()
         self.props_panel.property_changed.connect(self.on_property_changed)
@@ -164,10 +173,13 @@ class MainWindow(QMainWindow):
         self.editor_layout.addWidget(self.ribbon, 0)
         
         self.canvas = CADCanvas()
+        self.canvas.project = self.project # Inject project for advanced tools (Snap/Trim)
         self.canvas.shape_added.connect(self.on_shape_added)
         self.canvas.mouse_moved.connect(self.update_coords)
         self.canvas.selection_changed.connect(self.on_canvas_selection_changed)
         self.canvas.shape_deleted.connect(self.on_shape_deleted)
+        self.canvas.trim_requested.connect(self.on_trim_requested)
+        self.canvas.extend_requested.connect(self.on_extend_requested)
         self.editor_layout.addWidget(self.canvas, 1)
         
         self.setup_sidebar()
@@ -204,6 +216,10 @@ class MainWindow(QMainWindow):
         self.load_act = QAction("&Load Project", self)
         self.load_act.setShortcut("Ctrl+O")
         self.load_act.triggered.connect(self.load_project)
+        
+        self.export_dxf_act = QAction("&Export to DXF...", self)
+        self.export_dxf_act.setShortcut("Ctrl+E")
+        self.export_dxf_act.triggered.connect(self.on_export_dxf)
         
         self.exit_act = QAction("E&xit", self)
         self.exit_act.setShortcut("Alt+F4")
@@ -277,6 +293,25 @@ class MainWindow(QMainWindow):
         self.eraser_act.setShortcut("E")
         self.eraser_act.triggered.connect(lambda: self.canvas.set_tool("eraser"))
 
+        self.trim_act = QAction("Trim", self)
+        self.trim_act.setShortcut("TR")
+        self.trim_act.triggered.connect(lambda: self.canvas.set_tool("trim"))
+        
+        self.extend_act = QAction("Extend", self)
+        self.extend_act.setShortcut("EX")
+        self.extend_act.triggered.connect(lambda: self.canvas.set_tool("extend"))
+
+        # Undo/Redo Actions
+        self.undo_act = QAction("&Undo", self)
+        self.undo_act.setShortcut("Ctrl+Z")
+        self.undo_act.triggered.connect(self.undo_stack.undo)
+        self.undo_act.setEnabled(False)
+        
+        self.redo_act = QAction("&Redo", self)
+        self.redo_act.setShortcut("Ctrl+Shift+Z")
+        self.redo_act.triggered.connect(self.undo_stack.redo)
+        self.redo_act.setEnabled(False)
+
         # View Actions
         self.zoom_in_act = QAction("Zoom In", self)
         self.zoom_in_act.triggered.connect(self.canvas.zoom_in)
@@ -308,11 +343,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.save_act)
         file_menu.addAction(self.save_as_act)
         file_menu.addAction(self.load_act)
+        file_menu.addAction(self.export_dxf_act)
         file_menu.addSeparator()
         file_menu.addAction(self.exit_act)
         
         # Edit Menu
         edit_menu = menubar.addMenu("&Edit")
+        edit_menu.addAction(self.undo_act)
+        edit_menu.addAction(self.redo_act)
+        edit_menu.addSeparator()
         edit_menu.addAction(self.delete_act)
         
         # Draw Menu
@@ -443,6 +482,53 @@ class MainWindow(QMainWindow):
             painter.drawLine(12, 40, 18, 34)
             painter.drawLine(14, 44, 20, 38)
             painter.drawLine(16, 48, 22, 42)
+        elif kind == "Trim":
+            # Scissor-like or line cut
+            painter.setPen(QPen(QColor("#fff"), 2))
+            painter.drawLine(10, 10, 10, 54) # Vertical line
+            painter.drawLine(40, 32, 54, 32) # Horizontal line to cut
+            painter.setPen(QPen(QColor("#ff5555"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(12, 32, 38, 32) # Dashed cut part
+            # Scissor icon
+            painter.setPen(QPen(QColor("#ddd"), 2))
+            painter.drawLine(30, 20, 40, 44)
+            painter.drawLine(40, 20, 30, 44)
+            painter.drawLine(30, 20, 40, 44)
+            painter.drawLine(40, 20, 30, 44)
+        elif kind == "Extend":
+            # Extend icon: Line extending to a boundary
+            painter.setPen(QPen(QColor("#fff"), 2))
+            painter.drawLine(48, 10, 48, 54) # Boundary
+            painter.drawLine(10, 32, 40, 32) # Line
+            painter.setPen(QPen(QColor("#0088ff"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(40, 32, 48, 32) # Extension
+            # Arrow head
+            painter.drawLine(40, 32, 35, 27)
+            painter.drawLine(40, 32, 35, 37)
+        elif kind == "Undo":
+            painter.drawArc(15, 15, 34, 34, 30*16, 260*16)
+            # Arrow pointing left
+            painter.drawLine(15, 30, 22, 22)
+            painter.drawLine(15, 30, 24, 34)
+        elif kind == "Redo":
+            painter.drawArc(15, 15, 34, 34, -110*16, 260*16)
+            # Arrow pointing right
+            painter.drawLine(49, 30, 42, 22)
+            painter.drawLine(49, 30, 40, 34)
+        elif kind == "Snap Settings":
+            # Magnet shape
+            painter.drawArc(15, 10, 34, 34, 0, 180*16)
+            painter.drawLine(15, 27, 15, 50)
+            painter.drawLine(49, 27, 49, 50)
+        elif kind == "Export DXF":
+            painter.drawRect(12, 12, 40, 40)
+            painter.drawLine(20, 12, 20, 25)
+            painter.drawLine(44, 12, 44, 25)
+            # Arrow pointing out
+            painter.setPen(QPen(QColor("#00ff00"), 3))
+            painter.drawLine(32, 32, 54, 32)
+            painter.drawLine(54, 32, 48, 26)
+            painter.drawLine(54, 32, 48, 38)
             
         painter.end()
         return QIcon(pixmap)
@@ -479,7 +565,11 @@ class MainWindow(QMainWindow):
             "Insert Block": self.create_custom_icon("Insert Block"),
             "Rect Array": self.create_custom_icon("Rect Array"),
             "Polar Array": self.create_custom_icon("Polar Array"),
-            "Eraser": self.create_custom_icon("Eraser")
+            "Polar Array": self.create_custom_icon("Polar Array"),
+            "Eraser": self.create_custom_icon("Eraser"),
+            "Trim": self.create_custom_icon("Trim"),
+            "Extend": self.create_custom_icon("Extend"),
+            "Export to DXF": self.create_custom_icon("Export DXF")
         }
 
         # Home Tab -> Draw Group
@@ -503,10 +593,11 @@ class MainWindow(QMainWindow):
         # Home Tab -> Modify Group
         modify_grp = self.ribbon.home_tab.add_group("Modify")
         modify_tools = [
-            ("Select", self.select_act),
             ("Pan", self.pan_act),
             ("Delete", self.delete_act),
             ("Eraser", self.eraser_act),
+            ("Trim", self.trim_act),
+            ("Extend", self.extend_act),
             ("Group", self.group_act),
             ("Ungroup", self.ungroup_act),
             ("Rect Array", self.rect_array_act),
@@ -517,6 +608,20 @@ class MainWindow(QMainWindow):
             btn.setIcon(icons.get(name, QIcon()))
             self._connect_ribbon_btn(btn, act)
             modify_grp.addWidget(btn)
+        
+        # Home Tab -> Undo/Redo Group
+        undo_grp = self.ribbon.home_tab.add_group("History")
+        self.undo_btn = self.ribbon.create_ribbon_button("Undo")
+        self.undo_btn.setIcon(self.create_custom_icon("Undo"))
+        self.undo_btn.setEnabled(False)
+        self._connect_ribbon_btn(self.undo_btn, self.undo_act)
+        undo_grp.addWidget(self.undo_btn)
+        
+        self.redo_btn = self.ribbon.create_ribbon_button("Redo")
+        self.redo_btn.setIcon(self.create_custom_icon("Redo"))
+        self.redo_btn.setEnabled(False)
+        self._connect_ribbon_btn(self.redo_btn, self.redo_act)
+        undo_grp.addWidget(self.redo_btn)
 
         # Home Tab -> Layers Group
         layer_grp = self.ribbon.home_tab.add_group("Layers")
@@ -541,9 +646,11 @@ class MainWindow(QMainWindow):
             
         # Project Tab -> Manage Group
         proj_manage = self.ribbon.project_tab.add_group("Manage")
-        for act in [self.home_act, self.new_act, self.save_act, self.save_as_act, self.load_act, self.sidebar_act]:
-            btn = self.ribbon.create_ribbon_button(act.text().replace("&", ""))
-            btn.setIcon(icons.get(act.text(), QIcon()))
+        project_actions = [self.home_act, self.new_act, self.save_act, self.save_as_act, self.load_act, self.export_dxf_act, self.sidebar_act]
+        for act in project_actions:
+            name = act.text().replace("&", "").replace("...", "")
+            btn = self.ribbon.create_ribbon_button(name)
+            btn.setIcon(icons.get(name, QIcon()))
             btn.clicked.connect(lambda checked=False, a=act: a.trigger())
             proj_manage.addWidget(btn)
             
@@ -665,16 +772,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Items are already in the same group or not enough top-level items selected", 3000)
             return
             
-        # 2. Remove identified shapes and create Group
-        for s in shapes_to_group:
-            self.project.shapes.remove(s)
-            
+        # 2. Create Group and push as undoable command
         new_group = Group(members=shapes_to_group, layer_id=self.project.active_layer_id)
-        self.project.shapes.append(new_group)
-        
-        # 3. Re-render and Refresh Sidebar
-        self.render_project()
-        self.update_sidebar()
+        cmd = GroupShapesCommand(self.project, shapes_to_group, new_group, self._refresh_after_undo)
+        self.undo_stack.push(cmd)
         self.statusBar().showMessage(f"Grouped {len(shapes_to_group)} top-level items", 3000)
 
     def on_make_block(self):
@@ -895,18 +996,89 @@ class MainWindow(QMainWindow):
         ungrouped_count = 0
         for item in items:
             sid = item.data(0)
-            shape = next((s for s in self.project.shapes if s.id == sid), None)
             from app.models import Group
-            if isinstance(shape, Group):
-                # Move members back to top level
-                for member in shape.members:
-                    self.project.shapes.append(member)
-                self.project.shapes.remove(shape)
-                ungrouped_count += 1
+            for idx, shape in enumerate(self.project.shapes):
+                if shape.id == sid and isinstance(shape, Group):
+                    cmd = UngroupShapesCommand(self.project, shape, idx, self._refresh_after_undo)
+                    self.undo_stack.push(cmd)
+                    ungrouped_count += 1
+                    break
         
         if ungrouped_count > 0:
-            self.render_project()
             self.statusBar().showMessage(f"Ungrouped {ungrouped_count} groups", 3000)
+
+    def on_trim_requested(self, target_id, click_pos):
+        """Handle trim request: cut target shape against all other shapes."""
+        from app.trim_engine import TrimEngine
+        
+        # 1. Find target shape
+        target = next((s for s in self.project.shapes if s.id == target_id), None)
+        if not target: return
+        
+        # 2. Get Trim Info
+        cutters = [s for s in self.project.shapes if s.id != target_id]
+        preview, trim_info = TrimEngine.get_trim_segment(target, click_pos, cutters)
+        
+        if not trim_info:
+            self.statusBar().showMessage("No boundary found to trim.", 2000)
+            return
+            
+        # 3. Perform Trim
+        new_shapes = TrimEngine.perform_trim(target, trim_info)
+        
+        if new_shapes is None: return
+        
+        if not new_shapes:
+            # If trim results in empty list, it means the whole object is gone (or specific error)
+            # Usually we replace with empty list = delete
+            cmd = DeleteShapesCommand(self.project, [(self.project.shapes.index(target), target)], self._refresh_after_undo)
+        else:
+            # Assign IDs
+            for s in new_shapes:
+                s.id = str(uuid.uuid4())
+            
+            cmd = ReplaceShapesCommand(self.project, [target], new_shapes, self._refresh_after_undo)
+            
+        self.undo_stack.push(cmd)
+        self.statusBar().showMessage("Trimmed shape", 1000)
+
+    def on_extend_requested(self, target_id, click_pos):
+        """Handle extend request: extend target shape to nearest boundary."""
+        from app.trim_engine import ExtendEngine
+        
+        # 1. Find target shape
+        target = next((s for s in self.project.shapes if s.id == target_id), None)
+        if not target: return
+        
+        # 2. Get Extend Info
+        boundaries = [s for s in self.project.shapes if s.id != target_id]
+        preview, extend_info = ExtendEngine.get_extend_candidate(target, click_pos, boundaries)
+        
+        if not extend_info:
+            self.statusBar().showMessage("No boundary found to extend to.", 2000)
+            return
+            
+        # 3. Perform Extend
+        new_shapes = ExtendEngine.perform_extend(target, extend_info)
+        
+        if not new_shapes: return
+        
+        # Assign IDs
+        import uuid
+        for s in new_shapes:
+            s.id = str(uuid.uuid4())
+        
+        # Replace original with new extended version
+        cmd = ReplaceShapesCommand(self.project, [target], new_shapes, self._refresh_after_undo)
+        self.undo_stack.push(cmd)
+        self.statusBar().showMessage("Extended shape", 1000)
+
+    def toggle_ortho(self, checked):
+        if hasattr(self, 'canvas'):
+            self.canvas.ortho_mode = checked
+            state = "ON" if checked else "OFF"
+            self.statusBar().showMessage(f"Ortho: {state}", 2000)
+            self.ortho_btn.setText(f"Ortho: {state}")
 
     def setup_status_bar(self):
         self.status_bar = QStatusBar(self)
@@ -920,6 +1092,12 @@ class MainWindow(QMainWindow):
         self.snap_btn.setChecked(True)
         self.snap_btn.toggled.connect(self.toggle_snap)
         self.status_bar.addPermanentWidget(self.snap_btn)
+        
+        # Snap Settings Button (dropdown with checkboxes for each snap type)
+        self.snap_settings_btn = QPushButton("⚙ Snap Settings")
+        self.snap_settings_btn.setFixedHeight(22)
+        self.snap_settings_btn.clicked.connect(self._show_snap_settings_menu)
+        self.status_bar.addPermanentWidget(self.snap_settings_btn)
 
         self.ortho_btn = QPushButton("ORTHO OFF")
         self.ortho_btn.setCheckable(True)
@@ -959,6 +1137,10 @@ class MainWindow(QMainWindow):
             self.ortho_btn.toggle()
         elif cmd == "SNAP":
             self.snap_btn.toggle()
+        elif cmd == "UNDO":
+            self.undo_stack.undo()
+        elif cmd == "REDO":
+            self.undo_stack.redo()
         elif cmd == "HOME":
             self.show_home()
         elif cmd in ["DIM", "DIMENSION"]:
@@ -982,23 +1164,35 @@ class MainWindow(QMainWindow):
         if not selected:
             self.statusBar().showMessage("No item selected to delete", 3000)
             return
-            
+        
+        # Collect shapes with their indices for undo
+        shapes_with_indices = []
         for item in selected:
             shape_id = item.data(0)
             if shape_id:
-                self.project.shapes = [s for s in self.project.shapes if s.id != shape_id]
-            self.canvas.scene.removeItem(item)
-            
-        self.update_sidebar()
-        self.props_panel.clear_properties()
-        self.statusBar().showMessage(f"Deleted {len(selected)} item(s)", 2000)
+                for idx, s in enumerate(self.project.shapes):
+                    if s.id == shape_id:
+                        shapes_with_indices.append((idx, s))
+                        break
+        
+        if shapes_with_indices:
+            shapes_with_indices.sort(key=lambda x: x[0])
+            cmd = DeleteShapesCommand(self.project, shapes_with_indices, self._refresh_after_undo)
+            self.undo_stack.push(cmd)
+            self.statusBar().showMessage(f"Deleted {len(shapes_with_indices)} item(s)", 2000)
     
     def on_shape_deleted(self, shape_id):
         """Handle shape deletion from eraser tool."""
-        # Remove from project
-        self.project.shapes = [s for s in self.project.shapes if s.id != shape_id]
+        # Find the shape and its index for undo
+        for idx, s in enumerate(self.project.shapes):
+            if s.id == shape_id:
+                cmd = DeleteShapesCommand(self.project, [(idx, s)], self._refresh_after_undo)
+                self.undo_stack.push(cmd)
+                self.statusBar().showMessage("Shape erased", 1000)
+                return
         
-        # Re-render canvas
+        # Fallback if shape not found in top-level (shouldn't happen)
+        self.project.shapes = [s for s in self.project.shapes if s.id != shape_id]
         self.render_project()
         self.update_sidebar()
         self.props_panel.clear_properties()
@@ -1041,7 +1235,7 @@ class MainWindow(QMainWindow):
 
     def delete_project_record(self, path):
         reply = QMessageBox.question(self, 'Delete Project', 
-                                    f"Are you sure you want to remove '{os.path.basename(path)}' from recent projects?",
+                                    f"Are you sure you want to PERMANENTLY delete '{os.path.basename(path)}' and all associated files from disk?\nThis action cannot be undone.",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             self.db.delete_project(path)
@@ -1140,9 +1334,8 @@ class MainWindow(QMainWindow):
         from app.models import BlockReference
         if isinstance(item, BlockReference):
             shape = item
-            # ID is already set or will be generated in models
-            self.project.shapes.append(shape)
-            self.render_project()
+            cmd = AddShapeCommand(self.project, shape, self._refresh_after_undo)
+            self.undo_stack.push(cmd)
             return
 
         tool = item.data(1)
@@ -1185,17 +1378,16 @@ class MainWindow(QMainWindow):
         
         shape.id = str(uuid.uuid4())
         shape.layer_id = self.project.active_layer_id
-        self.project.shapes.append(shape)
-        # Store shape ID in QGraphicsItem for parametric retrieval
-        item.setData(0, shape.id)
-        item.setData(1, shape.type) # Ensure type is stored
         
-        self.update_sidebar()
+        # Push as undoable command (this calls render_project which recreates all items)
+        cmd = AddShapeCommand(self.project, shape, self._refresh_after_undo)
+        self.undo_stack.push(cmd)
 
     def new_project(self, checked=False):
         name, ok = QInputDialog.getText(self, "New Project", "Enter Project Name:")
         if ok and name:
             self.project = Project(name=name)
+            self.undo_stack.clear()
             self.layer_panel.set_project(self.project)
             self.update_layer_combo()
             
@@ -1277,6 +1469,20 @@ class MainWindow(QMainWindow):
         if path:
             self.load_project_by_path(path)
 
+    def on_export_dxf(self, checked=False):
+        path, _ = QFileDialog.getSaveFileName(self, "Export to DXF", "", "DXF Files (*.dxf)")
+        if not path:
+            return
+            
+        try:
+            from app.exporters import DXFExporter
+            DXFExporter.export_project(self.project, path)
+            self.statusBar().showMessage(f"Successfully exported to {os.path.basename(path)}", 5000)
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Export Error", f"Failed to export DXF: {str(e)}")
+            self.statusBar().showMessage("DXF Export failed", 3000)
+
     def load_project_by_path(self, path):
         print(f"[DEBUG] Loading project from: {path}")
         if not os.path.exists(path):
@@ -1292,6 +1498,7 @@ class MainWindow(QMainWindow):
             print(f"[DEBUG] Loaded JSON with {len(data.get('block_definitions', []))} block definitions")
             
             self.project = Project.from_dict(data)
+            self.undo_stack.clear()
             print(f"[DEBUG] Deserialized project: {self.project.name}")
             print(f"[DEBUG] Project now has {len(self.project.shapes)} shapes")
             
@@ -1317,6 +1524,12 @@ class MainWindow(QMainWindow):
         self.show_editor()
 
     def render_project(self):
+        # Capture current selection IDs before clearing
+        selected_ids = set()
+        for item in self.canvas.scene.selectedItems():
+            sid = item.data(0)
+            if sid: selected_ids.add(sid)
+            
         self.canvas.scene.clear()
         
         def render_shape(shape, parent_group=None, selectable=True):
@@ -1351,9 +1564,13 @@ class MainWindow(QMainWindow):
             elif isinstance(shape, Ellipse):
                 item = QGraphicsEllipseItem(shape.cx - shape.rx, shape.cy - shape.ry, shape.rx * 2, shape.ry * 2)
             elif isinstance(shape, Arc):
-                item = QGraphicsEllipseItem(shape.cx - shape.radius, shape.cy - shape.radius, shape.radius * 2, shape.radius * 2)
-                item.setStartAngle(shape.start_angle * 16.0)
-                item.setSpanAngle(shape.span_angle * 16.0)
+                path = QPainterPath()
+                r = shape.radius
+                rect = QRectF(shape.cx - r, shape.cy - r, r*2, r*2)
+                # CCW: Qt arcMoveTo/arcTo use degrees, 0 at East, CCW positive.
+                path.arcMoveTo(rect, shape.start_angle)
+                path.arcTo(rect, shape.start_angle, shape.span_angle)
+                item = QGraphicsPathItem(path)
             elif isinstance(shape, Polyline):
                 path = QPainterPath()
                 if shape.points:
@@ -1401,6 +1618,10 @@ class MainWindow(QMainWindow):
                 item.setFlag(item.GraphicsItemFlag.ItemIsSelectable, selectable)
                 item.setFlag(item.GraphicsItemFlag.ItemIsMovable, selectable and not is_locked)
                 
+                # Restore selection state
+                if shape.id in selected_ids:
+                    item.setSelected(True)
+
                 self.canvas.scene.addItem(item)
                 return item
             return None
@@ -1426,14 +1647,18 @@ class MainWindow(QMainWindow):
         if not shape:
             return
 
-        # Update model
+        # Record old value for undo
         if hasattr(shape, key):
-            setattr(shape, key, value)
-            if key == "layer_id" or shape.type == "block_ref":
-                self.render_project()
-                return
+            old_val = getattr(shape, key)
+            cmd = ModifyShapeCommand(
+                self.project, shape_id,
+                {key: old_val}, {key: value},
+                self._refresh_after_undo
+            )
+            self.undo_stack.push(cmd)
+            return  # The command handles setting the value and rendering
             
-        # Update canvas item
+        # Update canvas item directly for visual feedback (rare edge case)
         if isinstance(item, QGraphicsLineItem):
             l = item.line()
             p1, p2 = l.p1(), l.p2()
@@ -1495,3 +1720,62 @@ class MainWindow(QMainWindow):
                 item.setData(2, data)
             
         self.canvas.viewport().update()
+
+    # -----------------------------------------------------------------------
+    # Undo/Redo & Snap Settings helpers
+    # -----------------------------------------------------------------------
+
+    def _refresh_after_undo(self):
+        """Common callback used by all undo/redo commands to re-render everything."""
+        self.render_project()
+        self.update_sidebar()
+        # Refresh properties to reflect undone changes (with persistent selection)
+        self.props_panel.refresh_selection(self.canvas.scene.selectedItems())
+
+    def _update_undo_redo_state(self):
+        """Update enabled state of undo/redo actions and buttons."""
+        can_undo = self.undo_stack.can_undo()
+        can_redo = self.undo_stack.can_redo()
+        self.undo_act.setEnabled(can_undo)
+        self.redo_act.setEnabled(can_redo)
+        if hasattr(self, 'undo_btn'):
+            self.undo_btn.setEnabled(can_undo)
+        if hasattr(self, 'redo_btn'):
+            self.redo_btn.setEnabled(can_redo)
+        
+        # Update tooltip with command description
+        undo_text = self.undo_stack.undo_text()
+        redo_text = self.undo_stack.redo_text()
+        self.undo_act.setText(f"&Undo {undo_text}" if undo_text else "&Undo")
+        self.redo_act.setText(f"&Redo {redo_text}" if redo_text else "&Redo")
+
+    def _show_snap_settings_menu(self):
+        """Show a dropdown menu with checkboxes for each snap type."""
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu { background: #2b2b2b; border: 1px solid #444; padding: 5px; }
+            QMenu::item { padding: 4px 20px; color: #ddd; }
+            QMenu::item:selected { background: #0078d4; }
+        """)
+        
+        # "All On" / "All Off" actions
+        all_on_action = menu.addAction("✓ Enable All")
+        all_on_action.triggered.connect(lambda: self._set_all_snaps(True))
+        all_off_action = menu.addAction("✗ Disable All")
+        all_off_action.triggered.connect(lambda: self._set_all_snaps(False))
+        menu.addSeparator()
+        
+        for snap_type in SnapType:
+            action = menu.addAction(SNAP_LABELS[snap_type])
+            action.setCheckable(True)
+            action.setChecked(self.canvas.snap_engine.is_enabled(snap_type))
+            action.toggled.connect(lambda checked, st=snap_type: self.canvas.snap_engine.toggle(st, checked))
+        
+        # Show menu below the button
+        menu.exec(self.snap_settings_btn.mapToGlobal(
+            self.snap_settings_btn.rect().bottomLeft()
+        ))
+
+    def _set_all_snaps(self, enabled):
+        """Enable or disable all snap types."""
+        self.canvas.snap_engine.set_all(enabled)

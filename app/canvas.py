@@ -6,6 +6,8 @@ from PySide6.QtCore import Qt, QPointF, Signal, QRectF, QLineF
 from PySide6.QtGui import QPen, QColor, QWheelEvent, QMouseEvent, QKeyEvent, QPainter, QPolygonF, QPainterPath, QFont
 import math
 
+from app.snap_engine import SnapEngine, SnapResult, SnapType, SNAP_ABBREVS, draw_snap_indicator
+
 class DimensionItem(QGraphicsItem):
     def __init__(self, p1, p2, unit="mm", offset=40.0, parent=None):
         super().__init__(parent)
@@ -115,6 +117,8 @@ class CADCanvas(QGraphicsView):
     mouse_moved = Signal(QPointF)
     selection_changed = Signal(list)
     shape_deleted = Signal(str)  # Emits shape_id when deleting via eraser
+    trim_requested = Signal(str, QPointF)  # (shape_id, click_point)
+    extend_requested = Signal(str, QPointF)  # (shape_id, click_point)
     
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -158,9 +162,11 @@ class CADCanvas(QGraphicsView):
         
         # Snapping settings
         self.osnap_enabled = True
+        self.snap_engine = SnapEngine()
+        self.current_snap_result = None  # SnapResult or None
+        # Legacy compat properties
         self.current_snap_point = None
-        self.snap_type = None  # 'end', 'mid', 'center'
-        self.snap_pen = QPen(QColor(0, 255, 0), 2)
+        self.snap_type = None
         
         self.show_grid = True # Toggle for grid display
 
@@ -259,6 +265,7 @@ class CADCanvas(QGraphicsView):
         self.current_snap_point = None
         self.polyline_points = []
         self.dimension_stage = 0
+        self.trim_preview = None
         if self.temp_item and self.temp_item.scene():
             self.scene.removeItem(self.temp_item)
         self.temp_item = None
@@ -283,75 +290,51 @@ class CADCanvas(QGraphicsView):
             pass
 
     def find_snap_point(self, pos):
+        """Find the best snap point near pos using the SnapEngine."""
         if not self.osnap_enabled:
+            self.current_snap_result = None
+            self.current_snap_point = None
+            self.snap_type = None
             return None, None
-            
-        threshold = 20 / self.transform().m11()
-        snap_points = []
-        
-        for item in self.scene.items():
-            if item == self.temp_item: continue
-            if isinstance(item, QGraphicsLineItem):
-                p1, p2 = item.line().p1(), item.line().p2()
-                snap_points.append((p1, 'end'))
-                snap_points.append((p2, 'end'))
-                snap_points.append(((p1 + p2) / 2, 'mid'))
-            elif isinstance(item, QGraphicsRectItem):
-                r = item.rect()
-                for p in [r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()]:
-                    snap_points.append((p, 'end'))
-                snap_points.append(((r.topLeft() + r.topRight()) / 2, 'mid'))
-                snap_points.append(((r.bottomLeft() + r.bottomRight()) / 2, 'mid'))
-                snap_points.append(((r.topLeft() + r.bottomLeft()) / 2, 'mid'))
-                snap_points.append(((r.topRight() + r.bottomRight()) / 2, 'mid'))
-                snap_points.append((r.center(), 'center'))
-            elif isinstance(item, QGraphicsEllipseItem):
-                r = item.rect()
-                stype = item.data(1)
-                if stype in ['circle', 'ellipse', 'arc']:
-                    snap_points.append((r.center(), 'center'))
-                    if stype != 'arc':
-                        snap_points.append((QPointF(r.left(), r.center().y()), 'end'))
-                        snap_points.append((QPointF(r.right(), r.center().y()), 'end'))
-                        snap_points.append((QPointF(r.center().x(), r.top()), 'end'))
-                        snap_points.append((QPointF(r.center().x(), r.bottom()), 'end'))
-            elif isinstance(item, QGraphicsPathItem):
-                path = item.path()
-                for i in range(path.elementCount()):
-                    el = path.elementAt(i)
-                    snap_points.append((QPointF(el.x, el.y), 'end'))
-                
-        best_point = None
-        best_dist = threshold
-        best_type = None
-        
-        for p, t in snap_points:
-            dist = (p - pos).manhattanLength()
-            if dist < best_dist:
-                best_dist = dist
-                best_point = p
-                best_type = t
-                
-        return best_point, best_type
+
+        result = self.snap_engine.find_snap(
+            pos, self.scene, self.transform().m11(),
+            temp_item=self.temp_item,
+            grid_size=self.grid_size,
+            start_point=self.start_point,
+            project_shapes=self.project.shapes if hasattr(self, 'project') and self.project else None
+        )
+        self.current_snap_result = result
+
+        if result:
+            self.current_snap_point = result.point
+            self.snap_type = result.snap_type
+            return result.point, result.snap_type
+        else:
+            self.current_snap_point = None
+            self.snap_type = None
+            return None, None
 
     def drawForeground(self, painter: QPainter, rect: QRectF):
         super().drawForeground(painter, rect)
-        if self.current_snap_point:
-            painter.setPen(self.snap_pen)
-            s = 10 / self.transform().m11()
-            p = self.current_snap_point
+        
+        # Draw snap indicator
+        if self.current_snap_result:
+            s = 12 / self.transform().m11()
+            p = self.current_snap_result.point
+            snap_t = self.current_snap_result.snap_type
             
-            if self.snap_type == 'end':
-                painter.drawRect(QRectF(p.x() - s/2, p.y() - s/2, s, s))
-            elif self.snap_type == 'mid':
-                poly = QPolygonF([
-                    QPointF(p.x(), p.y() - s/2),
-                    QPointF(p.x() - s/2, p.y() + s/2),
-                    QPointF(p.x() + s/2, p.y() + s/2)
-                ])
-                painter.drawPolygon(poly)
-            elif self.snap_type == 'center':
-                painter.drawEllipse(p, s/2, s/2)
+            draw_snap_indicator(painter, p, snap_t, s)
+            
+            # Draw snap type label
+            label = SNAP_ABBREVS.get(snap_t, "")
+            if label:
+                painter.save()
+                font_size = max(1, int(8 / self.transform().m11()))
+                painter.setFont(QFont("Arial", font_size))
+                painter.setPen(QColor(0, 255, 0))
+                painter.drawText(QPointF(p.x() + s, p.y() - s / 2), label)
+                painter.restore()
         
         # Draw Selection Box
         if self.selection_box and self.selection_start and self.current_mouse_scene_pos:
@@ -369,6 +352,38 @@ class CADCanvas(QGraphicsView):
             painter.setBrush(fill_color)
             painter.setPen(pen)
             painter.drawRect(self.selection_box)
+            
+        # Draw Trim Preview
+        if hasattr(self, 'trim_preview') and self.trim_preview:
+            pen = QPen(QColor(255, 0, 0, 180), 3, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            
+            data = self.trim_preview
+            if isinstance(data, (tuple, list)) and len(data) == 2 and isinstance(data[0], QPointF):
+                # Line Segment
+                p1, p2 = data
+                painter.drawLine(p1, p2)
+                
+                # Draw X at ends
+                self._draw_x_mark(painter, p1, 10)
+                self._draw_x_mark(painter, p2, 10)
+            elif isinstance(data, dict):
+                # Arc/Circle Segment
+                rect = QRectF(data['cx'] - data['radius'], data['cy'] - data['radius'], 
+                              data['radius']*2, data['radius']*2)
+                
+                # Qt drawArc takes startAngle and spanAngle in 1/16th degrees
+                start16 = int(data['start_angle'] * 16)
+                span16 = int(data['span_angle'] * 16)
+                painter.drawArc(rect, start16, span16)
+                
+                # Calculate endpoints for X marks? (Optional, skipping for simplicity)
+
+    def _draw_x_mark(self, painter, center, size):
+        hs = size / 2
+        painter.drawLine(center.x() - hs, center.y() - hs, center.x() + hs, center.y() + hs)
+        painter.drawLine(center.x() - hs, center.y() + hs, center.x() + hs, center.y() - hs)
 
     def set_items_selectable(self, selectable):
         for item in self.scene.items():
@@ -436,6 +451,28 @@ class CADCanvas(QGraphicsView):
                 shape_id = item.data(3) if item.data(3) else item.data(0)
                 if shape_id:
                     self.shape_deleted.emit(shape_id)
+            return
+        
+        # Trim Tool: Click to trim shapes at intersections
+        if self.current_tool == "trim" and event.button() == Qt.MouseButton.LeftButton:
+            pos = self.mapToScene(event.position().toPoint())
+            item = self.scene.itemAt(pos, self.transform())
+            
+            if item and not isinstance(item, (QGraphicsTextItem,)):
+                shape_id = item.data(0)
+                if shape_id:
+                    self.trim_requested.emit(shape_id, pos)
+            return
+
+        # Extend Tool
+        if self.current_tool == "extend" and event.button() == Qt.MouseButton.LeftButton:
+            pos = self.mapToScene(event.position().toPoint())
+            item = self.scene.itemAt(pos, self.transform())
+            
+            if item and not isinstance(item, (QGraphicsTextItem,)):
+                shape_id = item.data(0)
+                if shape_id:
+                    self.extend_requested.emit(shape_id, pos)
             return
         
         if self.current_tool in ["line", "rect", "circle", "ellipse", "arc", "polyline", "dimension", "insert_block"] and event.button() == Qt.MouseButton.LeftButton:
@@ -628,6 +665,60 @@ class CADCanvas(QGraphicsView):
             self.current_mouse_scene_pos = current_point
             self.selection_box = QRectF(self.selection_start, self.current_mouse_scene_pos).normalized()
             self.viewport().update()
+        else:
+            # Hover Effect Logic (AutoCAD Style)
+            if self.current_tool == "trim":
+                if hasattr(self, 'project') and self.project:
+                    from app.trim_engine import TrimEngine
+                    
+                    item = self.scene.itemAt(current_point, self.transform())
+                    self.trim_preview = None
+                    
+                    if item and not isinstance(item, (QGraphicsTextItem,)):
+                        sid = item.data(0)
+                        target = next((s for s in self.project.shapes if s.id == sid), None)
+                        if target:
+                            cutters = [s for s in self.project.shapes if s.id != sid]
+                            preview, _ = TrimEngine.get_trim_segment(target, current_point, cutters)
+                            self.trim_preview = preview
+            elif self.current_tool == "extend":
+                if hasattr(self, 'project') and self.project:
+                    from app.trim_engine import ExtendEngine
+                    
+                    item = self.scene.itemAt(current_point, self.transform())
+                    self.trim_preview = None # Reuse trim_preview for convenience (it's just a geom)
+                    
+                    if item and not isinstance(item, (QGraphicsTextItem,)):
+                        sid = item.data(0)
+                        target = next((s for s in self.project.shapes if s.id == sid), None)
+                        if target:
+                            boundaries = [s for s in self.project.shapes if s.id != sid]
+                            preview, _ = ExtendEngine.get_extend_candidate(target, current_point, boundaries)
+                            self.trim_preview = preview
+            
+            elif self.current_tool is None or self.current_tool == "select":
+                item = self.scene.itemAt(current_point, self.transform())
+                
+                # Restore previous hovered item if different
+                if hasattr(self, 'hovered_item') and self.hovered_item and self.hovered_item != item:
+                    # Restore original pen
+                    if hasattr(self.hovered_item, 'orig_pen'):
+                        self.hovered_item.setPen(self.hovered_item.orig_pen)
+                    self.hovered_item = None
+                
+                if item and not isinstance(item, (QGraphicsTextItem,)):
+                    # Check if it's a selectable shape (has data)
+                    if item.data(0):
+                        if not hasattr(self, 'hovered_item') or self.hovered_item != item:
+                            self.hovered_item = item
+                            self.hovered_item.orig_pen = item.pen()
+                            
+                            # Thicker, brighter pen for highlight
+                            highlight_pen = QPen(item.pen())
+                            highlight_pen.setWidth(highlight_pen.width() + 2)
+                            # highlight_pen.setColor(QColor("#00aaff")) # Azure highlight
+                            # Keep Original Color but brighter? Or just thicker
+                            item.setPen(highlight_pen)
 
         self.viewport().update()
         super().mouseMoveEvent(event)
@@ -676,13 +767,31 @@ class CADCanvas(QGraphicsView):
                 self.polyline_points = []
                 self.viewport().update()
         elif event.key() == Qt.Key.Key_Escape:
+            # 1. Cancel current drawing operation
             if self.temp_item:
                 self.scene.removeItem(self.temp_item)
                 self.temp_item = None
+            
+            # 2. Reset Polyline
             self.polyline_points = []
             self.start_point = None
+            
+            # 3. Clear Selection if any
+            if self.scene.selectedItems():
+                self.scene.clearSelection()
+            else:
+                # 4. If no selection, Reset Tool to Default (Select)
+                self.set_tool(None)
+                # Also restore cursor
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                
             self.viewport().update()
         elif event.key() == Qt.Key.Key_Delete:
-            for item in self.scene.selectedItems():
-                self.scene.removeItem(item)
+            # Use main window's delete logic to handle undo/groups
+            main_win = self.window()
+            if hasattr(main_win, "delete_selected"):
+                main_win.delete_selected()
+            else:
+                for item in self.scene.selectedItems():
+                    self.scene.removeItem(item)
         super().keyPressEvent(event)

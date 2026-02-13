@@ -1,0 +1,28 @@
+Setting up project for Circular Trim verification...
+Created circle and line
+
+--- Test 1: Circle Trimmed by Line ---
+Clicking at PySide6.QtCore.QPointF(0.000000, 50.000000)
+Result: {'cx': 0.0, 'cy': 0.0, 'radius': 100, 'start_angle': 180.0, 'span_angle': 180.0}, {'type': 'circular', 'remove': (180.0, 180.0)}
+Info type: circular
+Remove Interval: (180.0, 180.0)
+Result shapes: 1
+Result Arc: Start 0.0, Span 180.0
+
+--- Test 2: Arc Trimmed by Line ---
+Clicking Arc at PySide6.QtCore.QPointF(50.000000, -50.000000)
+Result Arc: {'cx': 0.0, 'cy': 0.0, 'radius': 100, 'start_angle': 0.0, 'span_angle': 90.0}, {'type': 'circular', 'remove': (0.0, 90.0)}
+Remove Interval: (0.0, 90.0)
+PASS: Identified correct interval (0, 90)
+
+--- Test 3: Ellipse Trim ---
+Clicking Ellipse at PySide6.QtCore.QPointF(100.000000, 0.000000)
+Ellipse Trim Info: {'type': 'polyline', 'seg_idx': 0, 'line_info': {'type': 'line', 'interval': (0.0, 1.0), 'sorted_t': [0.0, 1.0]}}
+Info type: polyline
+Result shapes: 71
+PASS: Ellipse trimmed into segments
+
+--- Test 4: Circle Trimmed by Circle ---
+Circle-Circle Trim Info: {'type': 'circular', 'remove': (318.59037789072914, 82.81924421854171)}
+Remove Interval: (318.59037789072914, 82.81924421854171)
+PASS: Circle-Circle intersection correctly identified interval
