@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 import uuid
+from app.units import UnitFormat, AngleFormat
 
 @dataclass
 class Layer:
@@ -129,6 +130,10 @@ class Project:
     name: str
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     unit: str = "mm"
+    linear_unit_format: int = UnitFormat.DECIMAL.value
+    linear_precision: int = 2
+    angle_unit_format: int = AngleFormat.DECIMAL_DEGREES.value
+    angle_precision: int = 2
     shapes: List[Shape] = field(default_factory=list)
     layers: List[Layer] = field(default_factory=list)
     block_definitions: List[BlockDefinition] = field(default_factory=list)
@@ -144,6 +149,10 @@ class Project:
             "name": self.name,
             "id": self.id,
             "unit": self.unit,
+            "linear_unit_format": self.linear_unit_format,
+            "linear_precision": self.linear_precision,
+            "angle_unit_format": self.angle_unit_format,
+            "angle_precision": self.angle_precision,
             "active_layer_id": self.active_layer_id,
             "layers": [l.to_dict() for l in self.layers],
             "block_definitions": [bd.to_dict() for bd in self.block_definitions],
@@ -156,6 +165,10 @@ class Project:
             name=data["name"], 
             id=data["id"], 
             unit=data.get("unit", "mm"),
+            linear_unit_format=data.get("linear_unit_format", UnitFormat.DECIMAL.value),
+            linear_precision=data.get("linear_precision", 2),
+            angle_unit_format=data.get("angle_unit_format", AngleFormat.DECIMAL_DEGREES.value),
+            angle_precision=data.get("angle_precision", 2),
             active_layer_id=data.get("active_layer_id", "0")
         )
         # Load layers

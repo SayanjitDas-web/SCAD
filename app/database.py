@@ -19,6 +19,13 @@ class Database:
                 )
             """)
             
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
+            
             # Simple migration: check if content column exists
             cursor = conn.execute("PRAGMA table_info(projects)")
             columns = [info[1] for info in cursor.fetchall()]
@@ -62,3 +69,13 @@ class Database:
 
         with sqlite3.connect(self.db_name) as conn:
             conn.execute("DELETE FROM projects WHERE path = ?", (path,))
+
+    def set_setting(self, key, value):
+        with sqlite3.connect(self.db_name) as conn:
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+    def get_setting(self, key, default=None):
+        with sqlite3.connect(self.db_name) as conn:
+            cursor = conn.execute("SELECT value FROM settings WHERE key = ?", (key,))
+            row = cursor.fetchone()
+            return row[0] if row else default

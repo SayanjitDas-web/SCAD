@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-                             QPushButton, QListWidget, QListWidgetItem, QFrame)
+                             QPushButton, QListWidget, QListWidgetItem, QFrame, QLineEdit)
 from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QFont, QIcon, QPixmap
 import os
@@ -91,7 +91,7 @@ class HomeScreen(QWidget):
         left_layout = QVBoxLayout(left_panel)
         left_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        title = QLabel("AutoCAD-Tool")
+        title = QLabel("SCAD")
         title.setFont(QFont("Segoe UI", 32, QFont.Weight.Bold))
         title.setStyleSheet("color: #0078d4; margin-bottom: 20px;")
         
@@ -121,9 +121,57 @@ class HomeScreen(QWidget):
         left_layout.addWidget(self.resume_btn)
         left_layout.addWidget(self.new_btn)
         left_layout.addWidget(self.open_btn)
+        
+        left_layout.addSpacing(40)
+        self.setup_api_key_section(left_layout)
+        
         left_layout.addStretch()
         
         self.layout.addWidget(left_panel, 1)
+
+    def setup_api_key_section(self, layout):
+        api_frame = QFrame()
+        api_frame.setStyleSheet("""
+            QFrame { 
+                background: #2d2d2d; 
+                border: 1px solid #444; 
+                border-radius: 5px; 
+                padding: 10px;
+                max-width: 250px;
+            }
+        """)
+        api_layout = QVBoxLayout(api_frame)
+        
+        api_label = QLabel("Gemini AI API Key")
+        api_label.setStyleSheet("color: #aaa; font-size: 11px; font-weight: bold;")
+        
+        self.api_input = QLineEdit()
+        self.api_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_input.setPlaceholderText("Enter API Key...")
+        
+        # Load existing key
+        existing_key = self.db.get_setting("gemini_api_key", "")
+        self.api_input.setText(existing_key)
+        
+        self.api_input.setStyleSheet("""
+            QLineEdit { 
+                background: #1e1e1e; 
+                border: 1px solid #555; 
+                color: #fff; 
+                padding: 5px; 
+                border-radius: 3px;
+            }
+            QLineEdit:focus { border: 1px solid #0078d4; }
+        """)
+        self.api_input.textChanged.connect(self.on_api_key_changed)
+        
+        api_layout.addWidget(api_label)
+        api_layout.addWidget(self.api_input)
+        
+        layout.addWidget(api_frame, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def on_api_key_changed(self, text):
+        self.db.set_setting("gemini_api_key", text.strip())
 
     def set_resume_available(self, available):
         self.resume_btn.setVisible(available)

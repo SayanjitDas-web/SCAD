@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QMainWindow, QToolBar, QStatusBar, QVBoxLayout,
                              QMenu, QWidgetAction, QCheckBox)
 from PySide6.QtGui import QAction, QIcon, QPen, QFont, QPainter, QColor, QPixmap, QPainterPath, QTransform
 from PySide6.QtCore import Qt, QSize, QPointF, QRectF
+from app.units import UnitFormat, AngleFormat, UnitEngine
 import qdarkstyle
 
 from app.canvas import CADCanvas, DimensionItem
@@ -21,10 +22,125 @@ from app.database import Database
 from app.home_screen import HomeScreen
 from app.properties_panel import PropertiesPanel
 from app.layer_panel import LayerPanel
+from app.settings_dialog import CursorSettingsDialog
+from app.precision_dialogs import ShapeDimensionDialog
 from app.undo_redo import (UndoStack, AddShapeCommand, DeleteShapesCommand,
                            ModifyShapeCommand, GroupShapesCommand, UngroupShapesCommand,
                            ReplaceShapesCommand)
 from app.snap_engine import SnapType, SNAP_LABELS
+from app.snap_settings_dialog import SnapSettingsDialog
+from app.ai_panel import AIChatPanel
+from app.library_panel import BlockLibraryPanel
+
+class UnitsSettingsDialog(QDialog):
+    def __init__(self, project, parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Drawing Units")
+        self.setMinimumWidth(350)
+        
+        self.layout = QVBoxLayout(self)
+        self.form = QFormLayout()
+        
+        # Length Units
+        self.len_format_combo = QComboBox()
+        self.len_format_combo.addItem("Decimal", UnitFormat.DECIMAL.value)
+        self.len_format_combo.addItem("Architectural", UnitFormat.ARCHITECTURAL.value)
+        self.len_format_combo.addItem("Engineering", UnitFormat.ENGINEERING.value)
+        self.len_format_combo.addItem("Fractional", UnitFormat.FRACTIONAL.value)
+        self.len_format_combo.addItem("Scientific", UnitFormat.SCIENTIFIC.value)
+        self.len_format_combo.setCurrentIndex(self.len_format_combo.findData(project.linear_unit_format))
+        
+        self.len_prec_combo = QComboBox()
+        self.update_prec_list(project.linear_unit_format)
+        
+        self.form.addRow("Length Format:", self.len_format_combo)
+        self.form.addRow("Precision:", self.len_prec_combo)
+        
+        self.len_format_combo.currentIndexChanged.connect(self.on_format_changed)
+        
+        # Angle Units
+        self.angle_format_combo = QComboBox()
+        self.angle_format_combo.addItem("Decimal Degrees", AngleFormat.DECIMAL_DEGREES.value)
+        self.angle_format_combo.addItem("Deg/Min/Sec", AngleFormat.DEG_MIN_SEC.value)
+        self.angle_format_combo.addItem("Grads", AngleFormat.GRADS.value)
+        self.angle_format_combo.addItem("Radians", AngleFormat.RADIANS.value)
+        self.angle_format_combo.setCurrentIndex(self.angle_format_combo.findData(project.angle_unit_format))
+        
+        self.angle_prec_combo = QComboBox()
+        for i in range(9): self.angle_prec_combo.addItem(f"0.{'0'*i}")
+        self.angle_prec_combo.setCurrentIndex(project.angle_precision)
+        
+        self.form.addRow("Angle Format:", self.angle_format_combo)
+        self.form.addRow("Angle Precision:", self.angle_prec_combo)
+        
+        self.layout.addLayout(self.form)
+        
+        # Sample Box
+        self.sample_label = QLabel("Sample:\nLength: --\nAngle: --")
+        self.sample_label.setStyleSheet("background: #333; padding: 10px; border: 1px solid #555;")
+        self.layout.addWidget(self.sample_label)
+        
+        # Buttons
+        self.btns = QHBoxLayout()
+        self.ok_btn = QPushButton("OK")
+        self.cancel_btn = QPushButton("Cancel")
+        self.btns.addStretch()
+        self.btns.addWidget(self.ok_btn)
+        self.btns.addWidget(self.cancel_btn)
+        self.layout.addLayout(self.btns)
+        
+        self.ok_btn.clicked.connect(self.accept)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.update_sample()
+        
+        self.len_format_combo.currentIndexChanged.connect(self.update_sample)
+        self.len_prec_combo.currentIndexChanged.connect(self.update_sample)
+        self.angle_format_combo.currentIndexChanged.connect(self.update_sample)
+        self.angle_prec_combo.currentIndexChanged.connect(self.update_sample)
+
+    def on_format_changed(self):
+        fmt = self.len_format_combo.currentData()
+        self.update_prec_list(fmt)
+        self.update_sample()
+
+    def update_prec_list(self, fmt):
+        self.len_prec_combo.clear()
+        if fmt in [UnitFormat.ARCHITECTURAL.value, UnitFormat.FRACTIONAL.value]:
+            for i in range(1, 9):
+                self.len_prec_combo.addItem(f"1/{2**i}\"", i)
+        else:
+            for i in range(9):
+                self.len_prec_combo.addItem(f"0.{'0'*i}", i)
+        
+        # Try to restore precision if possible
+        idx = self.len_prec_combo.findData(self.project.linear_precision)
+        if idx >= 0: self.len_prec_combo.setCurrentIndex(idx)
+        else: self.len_prec_combo.setCurrentIndex(min(2, self.len_prec_combo.count()-1))
+
+    def update_sample(self):
+        l_fmt_raw = self.len_format_combo.currentData()
+        if l_fmt_raw is None: return
+        l_fmt = UnitFormat(l_fmt_raw)
+        l_prec = self.len_prec_combo.currentData()
+        if l_prec is None: l_prec = 2
+        
+        a_fmt_raw = self.angle_format_combo.currentData()
+        if a_fmt_raw is None: return
+        a_fmt = AngleFormat(a_fmt_raw)
+        a_prec = self.angle_prec_combo.currentIndex()
+        
+        l_str = UnitEngine.format_length(18.5, l_fmt, l_prec, self.project.unit)
+        a_str = UnitEngine.format_angle(45.1234, a_fmt, a_prec)
+        self.sample_label.setText(f"Sample:\nLength: {l_str}\nAngle: {a_str}")
+
+    def get_settings(self):
+        return {
+            "linear_format": self.len_format_combo.currentData(),
+            "linear_precision": self.len_prec_combo.currentData(),
+            "angle_format": self.angle_format_combo.currentData(),
+            "angle_precision": self.angle_prec_combo.currentIndex()
+        }
 
 class ArrayDialog(QDialog):
     def __init__(self, parent=None, is_polar=False):
@@ -185,6 +301,7 @@ class MainWindow(QMainWindow):
         self.setup_sidebar()
         self.setup_layer_dock()
         self.setup_command_line()
+        self.setup_status_bar_widgets()
         self.stack.addWidget(self.editor_container)
         
         # Initial UI Setup
@@ -232,34 +349,34 @@ class MainWindow(QMainWindow):
         # Tool Actions
         self.select_act = QAction("Select", self)
         self.select_act.setShortcut("S")
-        self.select_act.triggered.connect(lambda: self.canvas.set_tool("select"))
+        self.select_act.triggered.connect(lambda: self.activate_tool("select"))
         
         self.line_act = QAction("Line", self)
         self.line_act.setShortcut("L")
-        self.line_act.triggered.connect(lambda: self.canvas.set_tool("line"))
+        self.line_act.triggered.connect(lambda: self.activate_tool("line"))
         
         self.rect_act = QAction("Rectangle", self)
         self.rect_act.setShortcut("R")
-        self.rect_act.triggered.connect(lambda: self.canvas.set_tool("rect"))
+        self.rect_act.triggered.connect(lambda: self.activate_tool("rect"))
         
         self.ellipse_act = QAction("Ellipse", self)
         self.ellipse_act.setShortcut("E")
-        self.ellipse_act.triggered.connect(lambda: self.canvas.set_tool("ellipse"))
+        self.ellipse_act.triggered.connect(lambda: self.activate_tool("ellipse"))
         
         self.arc_act = QAction("Arc", self)
         self.arc_act.setShortcut("A")
-        self.arc_act.triggered.connect(lambda: self.canvas.set_tool("arc"))
+        self.arc_act.triggered.connect(lambda: self.activate_tool("arc"))
         
         self.dim_act = QAction("Dimension", self)
-        self.dim_act.triggered.connect(lambda: self.canvas.set_tool("dimension"))
+        self.dim_act.triggered.connect(lambda: self.activate_tool("dimension"))
         
         self.poly_act = QAction("Polyline", self)
         self.poly_act.setShortcut("P")
-        self.poly_act.triggered.connect(lambda: self.canvas.set_tool("polyline"))
+        self.poly_act.triggered.connect(lambda: self.activate_tool("polyline"))
         
         self.circle_act = QAction("Circle", self)
         self.circle_act.setShortcut("C")
-        self.circle_act.triggered.connect(lambda: self.canvas.set_tool("circle"))
+        self.circle_act.triggered.connect(lambda: self.activate_tool("circle"))
         
         self.pan_act = QAction("Pan", self)
         self.pan_act.setShortcut("Shift+P")
@@ -301,6 +418,36 @@ class MainWindow(QMainWindow):
         self.extend_act.setShortcut("EX")
         self.extend_act.triggered.connect(lambda: self.canvas.set_tool("extend"))
 
+        self.copy_act = QAction("Copy", self)
+        self.copy_act.setShortcut("CO")
+        self.copy_act.triggered.connect(lambda: self.activate_tool("copy"))
+        
+        self.mirror_act = QAction("Mirror", self)
+        self.mirror_act.setShortcut("MI")
+        self.mirror_act.triggered.connect(lambda: self.activate_tool("mirror"))
+        
+        self.offset_act = QAction("Offset", self)
+        self.offset_act.setShortcut("O")
+        self.offset_act.triggered.connect(lambda: self.activate_tool("offset"))
+
+        self.move_act = QAction("Move", self)
+        self.move_act.setShortcut("M")
+        self.move_act.triggered.connect(lambda: self.activate_tool("move"))
+
+        self.scale_act = QAction("Scale", self)
+        self.scale_act.setShortcut("SC")
+        self.scale_act.triggered.connect(lambda: self.activate_tool("scale"))
+
+        # Snap Actions
+        self.osnap_act = QAction("OSNAP", self)
+        self.osnap_act.setCheckable(True)
+        self.osnap_act.setChecked(True)
+        self.osnap_act.setShortcut("F3")
+        self.osnap_act.triggered.connect(self.toggle_osnap)
+        
+        self.snap_settings_act = QAction("Snap Settings", self)
+        self.snap_settings_act.triggered.connect(self.open_snap_settings)
+
         # Undo/Redo Actions
         self.undo_act = QAction("&Undo", self)
         self.undo_act.setShortcut("Ctrl+Z")
@@ -327,9 +474,13 @@ class MainWindow(QMainWindow):
         self.grid_act.setChecked(True)
         self.grid_act.triggered.connect(self.canvas.toggle_grid_display)
 
-        self.sidebar_act = self.dock.toggleViewAction()
-        self.sidebar_act.setText("Project Browser")
-        self.sidebar_act.setShortcut("Ctrl+B")
+        self.browser_act = self.browser_dock.toggleViewAction()
+        self.browser_act.setText("Project Browser")
+        self.browser_act.setShortcut("Ctrl+B")
+
+        self.props_act = self.props_dock.toggleViewAction()
+        self.props_act.setText("Properties")
+        self.props_act.setShortcut("Ctrl+I")
 
     def setup_menubar(self):
         menubar = self.menuBar()
@@ -368,7 +519,9 @@ class MainWindow(QMainWindow):
         view_menu = menubar.addMenu("&View")
         view_menu.addAction(self.pan_act)
         view_menu.addSeparator()
-        view_menu.addAction(self.dock.toggleViewAction())
+        view_menu.addAction(self.browser_act)
+        view_menu.addAction(self.props_act)
+        view_menu.addAction(self.layer_dock.toggleViewAction())
 
     def create_custom_icon(self, kind):
         pixmap = QPixmap(QSize(64, 64))
@@ -515,11 +668,54 @@ class MainWindow(QMainWindow):
             # Arrow pointing right
             painter.drawLine(49, 30, 42, 22)
             painter.drawLine(49, 30, 40, 34)
-        elif kind == "Snap Settings":
+        elif kind == "Snap Settings" or kind == "Settings":
             # Magnet shape
             painter.drawArc(15, 10, 34, 34, 0, 180*16)
             painter.drawLine(15, 27, 15, 50)
             painter.drawLine(49, 27, 49, 50)
+        elif kind == "Snap On":
+            # Magnet with a green check or just bright magnet
+            painter.setPen(QPen(QColor("#00ff00"), 3))
+            painter.drawArc(15, 10, 34, 34, 0, 180*16)
+            painter.drawLine(15, 27, 15, 50)
+            painter.drawLine(49, 27, 49, 50)
+        elif kind == "Snap Off":
+            # Magnet with a red X or faded
+            painter.setPen(QPen(QColor("#666666"), 3))
+            painter.drawArc(15, 10, 34, 34, 0, 180*16)
+            painter.drawLine(15, 27, 15, 50)
+            painter.drawLine(49, 27, 49, 50)
+            painter.setPen(QPen(QColor("#ff0000"), 2))
+            painter.drawLine(15, 15, 49, 50)
+        elif kind == "Copy":
+            painter.drawRect(15, 15, 25, 25)
+            painter.setPen(QPen(QColor("#00ff00"), 2, Qt.PenStyle.DashLine))
+            painter.drawRect(25, 25, 25, 25)
+        elif kind == "Mirror":
+            painter.setPen(QPen(QColor("#ffaa00"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(32, 10, 32, 54) # Axis
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawLine(15, 32, 25, 32)
+            painter.drawLine(49, 32, 39, 32)
+        elif kind == "Offset":
+            painter.drawArc(15, 15, 34, 34, 0, 180*16)
+            painter.drawArc(22, 22, 20, 20, 0, 180*16)
+        elif kind == "Move":
+            # 4-way arrow
+            painter.drawLine(32, 15, 32, 49)
+            painter.drawLine(15, 32, 49, 32)
+            # heads
+            painter.drawLine(32, 15, 27, 20); painter.drawLine(32, 15, 37, 20)
+            painter.drawLine(32, 49, 27, 44); painter.drawLine(32, 49, 37, 44)
+        elif kind == "Scale":
+            # Scale icon: Small square and large square
+            painter.drawRect(12, 32, 20, 20)
+            painter.setPen(QPen(QColor("#0078d4"), 2, Qt.PenStyle.DashLine))
+            painter.drawRect(12, 12, 40, 40)
+            # Arrow from small to large
+            painter.setPen(QPen(QColor("#0f0"), 2))
+            painter.drawLine(25, 35, 45, 15)
+            painter.drawLine(45, 15, 38, 15); painter.drawLine(45, 15, 45, 22)
         elif kind == "Export DXF":
             painter.drawRect(12, 12, 40, 40)
             painter.drawLine(20, 12, 20, 25)
@@ -561,6 +757,8 @@ class MainWindow(QMainWindow):
             "Group": self.create_custom_icon("Group"),
             "Ungroup": self.create_custom_icon("Ungroup"),
             "Layers": self.create_custom_icon("Layers"),
+            "Snap On": self.create_custom_icon("Snap On"),
+            "Settings": self.create_custom_icon("Settings"),
             "Create Block": self.create_custom_icon("Create Block"),
             "Insert Block": self.create_custom_icon("Insert Block"),
             "Rect Array": self.create_custom_icon("Rect Array"),
@@ -569,6 +767,11 @@ class MainWindow(QMainWindow):
             "Eraser": self.create_custom_icon("Eraser"),
             "Trim": self.create_custom_icon("Trim"),
             "Extend": self.create_custom_icon("Extend"),
+            "Copy": self.create_custom_icon("Copy"),
+            "Mirror": self.create_custom_icon("Mirror"),
+            "Offset": self.create_custom_icon("Offset"),
+            "Move": self.create_custom_icon("Move"),
+            "Scale": self.create_custom_icon("Scale"),
             "Export to DXF": self.create_custom_icon("Export DXF")
         }
 
@@ -598,6 +801,11 @@ class MainWindow(QMainWindow):
             ("Eraser", self.eraser_act),
             ("Trim", self.trim_act),
             ("Extend", self.extend_act),
+            ("Copy", self.copy_act),
+            ("Mirror", self.mirror_act),
+            ("Offset", self.offset_act),
+            ("Move", self.move_act),
+            ("Scale", self.scale_act),
             ("Group", self.group_act),
             ("Ungroup", self.ungroup_act),
             ("Rect Array", self.rect_array_act),
@@ -630,6 +838,21 @@ class MainWindow(QMainWindow):
         self.layer_combo.currentIndexChanged.connect(self.on_layer_combo_changed)
         self.layer_combo.setStyleSheet("color: white; background: #333; padding: 5px; min-width: 100px;")
         layer_grp.addWidget(self.layer_combo)
+
+        # Home Tab -> Snap Group
+        snap_grp = self.ribbon.home_tab.add_group("Snap")
+        
+        self.osnap_btn = self.ribbon.create_ribbon_button("OSNAP (F3)")
+        self.osnap_btn.setCheckable(True)
+        self.osnap_btn.setChecked(True)
+        self.osnap_btn.setIcon(self.create_custom_icon("Snap On"))
+        self.osnap_btn.clicked.connect(self.osnap_act.trigger)
+        snap_grp.addWidget(self.osnap_btn)
+        
+        settings_btn = self.ribbon.create_ribbon_button("Settings")
+        settings_btn.setIcon(self.create_custom_icon("Settings"))
+        settings_btn.clicked.connect(self.snap_settings_act.trigger)
+        snap_grp.addWidget(settings_btn)
         
         layer_prop_btn = self.ribbon.create_ribbon_button("Layer Props")
         layer_prop_btn.setIcon(icons.get("Layers", QIcon()))
@@ -643,10 +866,25 @@ class MainWindow(QMainWindow):
             btn.setIcon(icons.get(name, QIcon()))
             self._connect_ribbon_btn(btn, act)
             blocks_grp.addWidget(btn)
+        
+        # Library Toggle
+        self.lib_btn = self.ribbon.create_ribbon_button("Block Library")
+        self.lib_btn.setCheckable(True)
+        self.lib_btn.setIcon(icons.get("Insert Block", QIcon())) # Reuse icon
+        self.lib_btn.clicked.connect(self.toggle_library_panel)
+        blocks_grp.addWidget(self.lib_btn)
+        
+        # Home Tab -> AI Designer Group
+        ai_grp = self.ribbon.home_tab.add_group("AI Designer")
+        self.ai_toggle_btn = self.ribbon.create_ribbon_button("AI Agent")
+        self.ai_toggle_btn.setCheckable(True)
+        self.ai_toggle_btn.setIcon(self.create_custom_icon("AI Agent"))
+        self.ai_toggle_btn.clicked.connect(self.toggle_ai_panel)
+        ai_grp.addWidget(self.ai_toggle_btn)
             
         # Project Tab -> Manage Group
         proj_manage = self.ribbon.project_tab.add_group("Manage")
-        project_actions = [self.home_act, self.new_act, self.save_act, self.save_as_act, self.load_act, self.export_dxf_act, self.sidebar_act]
+        project_actions = [self.home_act, self.new_act, self.save_act, self.save_as_act, self.load_act, self.export_dxf_act, self.browser_act]
         for act in project_actions:
             name = act.text().replace("&", "").replace("...", "")
             btn = self.ribbon.create_ribbon_button(name)
@@ -663,6 +901,10 @@ class MainWindow(QMainWindow):
         self.unit_combo.setStyleSheet("color: white; background: #333; padding: 5px;")
         units_grp.addWidget(QLabel("Project Units:"))
         units_grp.addWidget(self.unit_combo)
+        
+        self.units_btn = QPushButton("Advanced Units...")
+        self.units_btn.clicked.connect(self.open_units_settings)
+        units_grp.addWidget(self.units_btn)
 
         # View Tab -> Zoom Group
         zoom_grp = self.ribbon.view_tab.add_group("Zoom")
@@ -696,13 +938,29 @@ class MainWindow(QMainWindow):
         ortho_btn.setCheckable(True)
         ortho_btn.toggled.connect(self.ortho_btn.setChecked) # Sync with status bar
         display_grp.addWidget(ortho_btn)
+
+        # Cursor Settings Button
+        cursor_btn = self.ribbon.create_ribbon_button("Cursor")
+        cursor_btn.setIcon(icons.get("Select", QIcon())) # Placeholder icon
+        cursor_btn.clicked.connect(self.on_cursor_settings)
+        display_grp.addWidget(cursor_btn)
         
         # View Tab -> Windows Group
         win_grp = self.ribbon.view_tab.add_group("Windows")
         browser_btn = self.ribbon.create_ribbon_button("Show Browser")
         browser_btn.setIcon(icons.get("Project Browser", QIcon()))
-        browser_btn.clicked.connect(self.sidebar_act.trigger)
+        browser_btn.clicked.connect(lambda: self.browser_dock.show())
         win_grp.addWidget(browser_btn)
+
+        props_btn = self.ribbon.create_ribbon_button("Properties")
+        props_btn.setIcon(icons.get("Select", QIcon())) # Using Select icon as placeholder for Properties
+        props_btn.clicked.connect(lambda: self.props_dock.show())
+        win_grp.addWidget(props_btn)
+
+        lib_view_btn = self.ribbon.create_ribbon_button("Show Library")
+        lib_view_btn.setIcon(icons.get("Insert Block", QIcon()))
+        lib_view_btn.clicked.connect(lambda: self.library_dock.show())
+        win_grp.addWidget(lib_view_btn)
 
     def setup_layer_dock(self):
         self.layer_dock = QDockWidget("Layers", self)
@@ -735,6 +993,30 @@ class MainWindow(QMainWindow):
     def on_layer_config_changed(self):
         self.update_layer_combo()
         self.render_project()
+
+    def activate_tool(self, tool_name):
+        if tool_name in ["line", "rect", "circle", "ellipse", "offset"]:
+            dialog = ShapeDimensionDialog(tool_name, self)
+            if dialog.exec():
+                dims = dialog.get_dimensions()
+                if dims:
+                    self.canvas.set_tool(tool_name, **dims)
+                else:
+                    # Manual mode selected in dialog
+                    self.canvas.set_tool(tool_name)
+            else:
+                # Cancelled: don't change tool or go to select? 
+                # Standards suggest cancelling the whole operation.
+                pass
+        else:
+            self.canvas.set_tool(tool_name)
+
+    def on_cursor_settings(self):
+        config = self.canvas.get_cursor_config()
+        dialog = CursorSettingsDialog(config, self)
+        if dialog.exec():
+            new_config = dialog.get_config()
+            self.canvas.update_cursor_config(new_config)
 
     def on_active_layer_changed(self, layer_id):
         self.update_layer_combo()
@@ -1145,6 +1427,8 @@ class MainWindow(QMainWindow):
             self.show_home()
         elif cmd in ["DIM", "DIMENSION"]:
             self.dim_act.trigger()
+        elif cmd == "AI":
+            self.toggle_ai_panel(True)
         else:
             self.statusBar().showMessage(f"Unknown command: {cmd}", 3000)
 
@@ -1199,7 +1483,14 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Shape erased", 1000)
             
     def update_coords(self, pos):
-        self.coord_label.setText(f"X: {pos.x():.2f} {self.project.unit}, Y: {pos.y():.2f} {self.project.unit}")
+        # Use UnitEngine to format coordinates
+        l_fmt = UnitFormat(self.project.linear_unit_format)
+        l_prec = self.project.linear_precision
+        
+        x_str = UnitEngine.format_length(pos.x(), l_fmt, l_prec, self.project.unit)
+        y_str = UnitEngine.format_length(pos.y(), l_fmt, l_prec, self.project.unit)
+        
+        self.coord_label.setText(f"X: {x_str}, Y: {y_str}")
 
     def on_unit_changed(self, unit):
         self.project.unit = unit
@@ -1208,9 +1499,21 @@ class MainWindow(QMainWindow):
         self.props_panel.refresh_selection(self.canvas.scene.selectedItems())
         # Update dimension items on canvas
         for item in self.canvas.scene.items():
-            if isinstance(item, DimensionItem):
-                item.set_unit(unit)
+            if hasattr(item, "set_unit"): # DimensionItem
+                item.set_unit(unit, self.project.linear_unit_format, self.project.linear_precision)
         self.canvas.viewport().update()
+
+    def open_units_settings(self):
+        dialog = UnitsSettingsDialog(self.project, self)
+        if dialog.exec():
+            settings = dialog.get_settings()
+            self.project.linear_unit_format = settings["linear_format"]
+            self.project.linear_precision = settings["linear_precision"]
+            self.project.angle_unit_format = settings["angle_format"]
+            self.project.angle_precision = settings["angle_precision"]
+            
+            self.statusBar().showMessage("Units settings updated.", 3000)
+            self.on_unit_changed(self.project.unit) # Refresh visuals
 
 
     def toggle_ortho(self, enabled):
@@ -1245,18 +1548,24 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(1)
 
     def setup_sidebar(self):
-        self.dock = QDockWidget("Project Browser", self)
-        self.dock_content = QWidget()
-        self.dock_layout = QVBoxLayout(self.dock_content)
-        
+        # 1. Project Browser Dock
+        self.browser_dock = QDockWidget("Project Browser", self)
         self.list_widget = QListWidget()
-        self.dock_layout.addWidget(self.list_widget, 1)
+        self.browser_dock.setWidget(self.list_widget)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.browser_dock)
         
-        # Add Properties Panel to Sidebar
-        self.dock_layout.addWidget(self.props_panel, 1)
+        # 2. Properties Panel Dock
+        self.props_dock = QDockWidget("Properties", self)
+        self.props_dock.setWidget(self.props_panel)
+        # Dock it below the browser dock by default
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.props_dock)
         
-        self.dock.setWidget(self.dock_content)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+        # 3. AI Designer Dock (Hidden by default)
+        self.setup_ai_dock()
+        
+        # 4. Standard Block Library Dock (Hidden by default)
+        self.setup_library_dock()
+        
         self.update_sidebar()
 
     def update_sidebar(self):
@@ -1268,8 +1577,128 @@ class MainWindow(QMainWindow):
         header.setFlags(header.flags() & ~Qt.ItemFlag.ItemIsSelectable)
         header.setBackground(QColor("#333"))
         self.list_widget.addItem(header)
+
+    def setup_ai_dock(self):
+        self.ai_dock = QDockWidget("AI CAD Designer", self)
+        self.ai_panel = AIChatPanel(self)
         
-        # Shapes
+        # Load API Key from DB
+        api_key = self.db.get_setting("gemini_api_key")
+        if api_key:
+            self.ai_panel.ai.reconfigure(api_key)
+            
+        self.ai_panel.shapes_generated.connect(self.on_ai_shapes_generated)
+        self.ai_dock.setWidget(self.ai_panel)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.ai_dock)
+        self.ai_dock.hide()
+
+    def toggle_ai_panel(self, checked):
+        if checked:
+            # Refresh API Key just in case it was changed on Home Screen
+            api_key = self.db.get_setting("gemini_api_key")
+            if api_key:
+                self.ai_panel.ai.reconfigure(api_key)
+                
+            self.ai_dock.show()
+            self.ai_dock.raise_()
+        else:
+            self.ai_dock.hide()
+        if hasattr(self, 'ai_toggle_btn'):
+            self.ai_toggle_btn.setChecked(checked)
+
+    def setup_library_dock(self):
+        self.library_dock = QDockWidget("Block Library", self)
+        self.library_panel = BlockLibraryPanel(self)
+        self.library_panel.block_selected.connect(self.on_insert_library_block)
+        self.canvas.block_placed.connect(self.finalize_block_placement)
+        
+        self.library_dock.setWidget(self.library_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.library_dock)
+        self.library_dock.hide()
+
+    def toggle_library_panel(self, checked):
+        if checked:
+            self.library_dock.show()
+            self.library_dock.raise_()
+        else:
+            self.library_dock.hide()
+
+    def on_insert_library_block(self, block_id):
+        """User clicked 'Insert' in the Library Panel."""
+        from app.standard_library import get_block_by_id
+        from app.models import BlockReference, BlockDefinition
+        
+        lib_block = get_block_by_id(block_id)
+        if not lib_block: return
+        
+        # 1. Register definition if missing
+        exists = any(bd.id == block_id for bd in self.project.block_definitions)
+        if not exists:
+            bd_shapes = self.ai_panel.ai.parse_shapes(lib_block["shapes"])
+            new_bd = BlockDefinition(id=block_id, name=lib_block["name"], shapes=bd_shapes)
+            self.project.block_definitions.append(new_bd)
+            
+        # 2. Trigger Canvas Insertion Tool
+        self.canvas.insert_block_id = block_id
+        self.canvas.insert_block_ghost = None # Reset ghost
+        self.canvas.set_tool("insert_block")
+        
+        self.statusBar().showMessage(f"Click on canvas to place {lib_block['name']}.", 5000)
+
+    def finalize_block_placement(self, block_id, point):
+        """Called when user clicks on canvas to place a library block."""
+        from app.models import BlockReference
+        
+        new_ref = BlockReference(
+            block_id=block_id,
+            x=point.x(), y=point.y(),
+            layer_id=self.project.active_layer_id
+        )
+        
+        cmd = AddShapeCommand(self.project, new_ref, self._refresh_after_undo)
+        self.undo_stack.push(cmd)
+        
+        # Optionally return to selection tool
+        self.canvas.set_tool(None)
+        self.canvas.insert_block_id = None
+        self.canvas.insert_block_ghost = None
+        
+        self.statusBar().showMessage(f"Placed block at ({point.x():.1f}, {point.y():.1f})", 3000)
+        self.render_project()
+
+    def on_ai_shapes_generated(self, shapes):
+        """Adds shapes generated by AI to the project with undo support."""
+        if not shapes: return
+        
+        from app.standard_library import get_block_by_id
+        from app.models import BlockReference, Group, BlockDefinition
+        
+        # 1. Register any needed BlockDefinitions first
+        for shape in shapes:
+            if isinstance(shape, BlockReference):
+                # Check if block exists
+                exists = any(bd.id == shape.block_id for bd in self.project.block_definitions)
+                if not exists:
+                    lib_block = get_block_by_id(shape.block_id)
+                    if lib_block:
+                        # Register the standard block
+                        bd_shapes = self.ai_panel.ai.parse_shapes(lib_block["shapes"])
+                        new_bd = BlockDefinition(id=shape.block_id, name=lib_block["name"], shapes=bd_shapes)
+                        self.project.block_definitions.append(new_bd)
+        
+        # 2. Add shapes to project with undo support
+        # We block signals to avoid multiple refreshes
+        self.list_widget.blockSignals(True)
+        
+        for shape in shapes:
+            cmd = AddShapeCommand(self.project, shape, self._refresh_after_undo)
+            self.undo_stack.push(cmd)
+            
+        self.statusBar().showMessage(f"AI generated and added {len(shapes)} professional shapes.", 3000)
+        
+        # 3. Refresh Sidebar
+        self.list_widget.clear()
+        self.list_widget.addItem(QListWidgetItem("--- PROJECT SHAPES ---"))
         for i, shape in enumerate(self.project.shapes):
             if shape.type == "block_ref":
                 bd = next((d for d in self.project.block_definitions if d.id == shape.block_id), None)
@@ -1331,8 +1760,8 @@ class MainWindow(QMainWindow):
         self.list_widget.blockSignals(False)
 
     def on_shape_added(self, item):
-        from app.models import BlockReference
-        if isinstance(item, BlockReference):
+        from app.models import Shape
+        if isinstance(item, Shape):
             shape = item
             cmd = AddShapeCommand(self.project, shape, self._refresh_after_undo)
             self.undo_stack.push(cmd)
@@ -1365,7 +1794,7 @@ class MainWindow(QMainWindow):
                 else:
                     shape = Arc()
             else:
-                path = item.path()
+                path = QPainterPath()
                 points = []
                 for i in range(path.elementCount()):
                     el = path.elementAt(i)
@@ -1384,19 +1813,14 @@ class MainWindow(QMainWindow):
         self.undo_stack.push(cmd)
 
     def new_project(self, checked=False):
-        name, ok = QInputDialog.getText(self, "New Project", "Enter Project Name:")
-        if ok and name:
-            self.project = Project(name=name)
-            self.undo_stack.clear()
-            self.layer_panel.set_project(self.project)
-            self.update_layer_combo()
-            
-            # Sync default color
-            self.canvas.set_active_color("#ffffff")
-            
-            self.canvas.scene.clear()
-            self.update_sidebar()
-            self.show_editor()
+        self.project = Project(name="New Project")
+        self.canvas.project = self.project # Sync for snap/trim tools
+        self.undo_stack.clear()
+        self.current_project_path = None
+        self.update_layer_combo()
+        self.render_project()
+        self.show_editor()
+        self.statusBar().showMessage("New project created", 3000)
 
     def save_project(self, checked=False):
         if self.current_project_path:
@@ -1498,6 +1922,7 @@ class MainWindow(QMainWindow):
             print(f"[DEBUG] Loaded JSON with {len(data.get('block_definitions', []))} block definitions")
             
             self.project = Project.from_dict(data)
+            self.canvas.project = self.project # Sync for snap/trim tools
             self.undo_stack.clear()
             print(f"[DEBUG] Deserialized project: {self.project.name}")
             print(f"[DEBUG] Project now has {len(self.project.shapes)} shapes")
@@ -1579,7 +2004,9 @@ class MainWindow(QMainWindow):
                         path.lineTo(p[0], p[1])
                 item = QGraphicsPathItem(path)
             elif isinstance(shape, DimensionLine):
-                item = DimensionItem(QPointF(shape.x1, shape.y1), QPointF(shape.x2, shape.y2), self.project.unit, offset=shape.offset)
+                item = DimensionItem(QPointF(shape.x1, shape.y1), QPointF(shape.x2, shape.y2), 
+                                     self.project.unit, self.project.linear_unit_format, self.project.linear_precision,
+                                     offset=shape.offset)
             elif hasattr(shape, "type") and shape.type == "block_ref":
                 # Render Block Reference
                 from app.models import BlockReference
@@ -1607,7 +2034,7 @@ class MainWindow(QMainWindow):
                         item = group_item
             
             if item:
-                if not isinstance(item, QGraphicsItemGroup):
+                if hasattr(item, 'setPen'):
                     item.setPen(pen)
                 item.setData(0, shape.id)
                 item.setData(1, shape.type)
@@ -1727,8 +2154,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_after_undo(self):
         """Common callback used by all undo/redo commands to re-render everything."""
+        self.canvas.project = self.project # Ensure sync
         self.render_project()
         self.update_sidebar()
+        self.update_layer_combo()
         # Refresh properties to reflect undone changes (with persistent selection)
         self.props_panel.refresh_selection(self.canvas.scene.selectedItems())
 
@@ -1779,3 +2208,37 @@ class MainWindow(QMainWindow):
     def _set_all_snaps(self, enabled):
         """Enable or disable all snap types."""
         self.canvas.snap_engine.set_all(enabled)
+    def setup_status_bar_widgets(self):
+        self.osnap_status_label = QLabel(" SNAP ")
+        self.osnap_status_label.setToolTip("Object Snap (F3)")
+        self.osnap_status_label.setStyleSheet("color: #00ff00; font-weight: bold; border: 1px solid #444; padding: 2px;")
+        self.statusBar().addPermanentWidget(self.osnap_status_label)
+        
+    def toggle_osnap(self, checked):
+        self.canvas.osnap_enabled = checked
+        
+        # Guard against deleted C++ objects during UI transitions
+        try:
+            if hasattr(self, "osnap_btn") and self.osnap_btn:
+                self.osnap_btn.setChecked(checked)
+                self.osnap_btn.setIcon(self.create_custom_icon("Snap On" if checked else "Snap Off"))
+        except RuntimeError:
+            pass
+            
+        try:
+            if hasattr(self, "osnap_status_label") and self.osnap_status_label:
+                if checked:
+                    self.osnap_status_label.setStyleSheet("color: #00ff00; font-weight: bold; border: 1px solid #444; padding: 2px;")
+                    self.osnap_status_label.setText(" SNAP ")
+                else:
+                    self.osnap_status_label.setStyleSheet("color: #666; font-weight: normal; border: 1px solid #444; padding: 2px;")
+                    self.osnap_status_label.setText(" snap ")
+        except RuntimeError:
+            pass
+                
+        self.statusBar().showMessage(f"OSNAP {'ON' if checked else 'OFF'}", 2000)
+
+    def open_snap_settings(self):
+        dict_dlg = SnapSettingsDialog(self.canvas.snap_engine, self)
+        if dict_dlg.exec():
+            self.canvas.viewport().update()

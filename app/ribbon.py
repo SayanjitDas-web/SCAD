@@ -1,16 +1,56 @@
 from PySide6.QtWidgets import (QTabWidget, QWidget, QHBoxLayout, QToolButton, 
-                             QSizePolicy, QVBoxLayout, QLabel)
+                             QSizePolicy, QVBoxLayout, QLabel, QScrollArea)
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QIcon
 
 class RibbonTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.layout = QHBoxLayout(self)
-        self.layout.setContentsMargins(2, 2, 2, 2)
-        self.layout.setSpacing(3)
-        self.layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        
+        # Main layout for the tab widget
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+
+        # Scroll Area to handle horizontal overflow
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scroll_area.setStyleSheet("background: transparent; border: none;")
+
+        # Container widget for ribbon groups
+        self.content_widget = QWidget()
+        self.content_widget.setStyleSheet("background: transparent;")
+        self.content_layout = QHBoxLayout(self.content_widget)
+        self.content_layout.setContentsMargins(2, 2, 2, 8) # Added more bottom margin for scrollbar
+        self.content_layout.setSpacing(3)
+        self.content_layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        
+        # Style the scrollbar to be thin and non-obtrusive
+        self.scroll_area.horizontalScrollBar().setStyleSheet("""
+            QScrollBar:horizontal {
+                height: 6px;
+                background: #2b2b2b;
+                margin: 0px 0px 0px 0px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #555;
+                min-width: 20px;
+                border-radius: 3px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #0078d4;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                width: 0px;
+            }
+        """)
+
+        self.scroll_area.setWidget(self.content_widget)
+        self.main_layout.addWidget(self.scroll_area)
 
     def add_group(self, label):
         group_widget = QWidget()
@@ -28,24 +68,24 @@ class RibbonTab(QWidget):
         group_label.setStyleSheet("font-size: 10px; color: #888;")
         group_layout.addWidget(group_label)
         
-        self.layout.addWidget(group_widget)
+        self.content_layout.addWidget(group_widget)
         
         # Vertical separator
         separator = QWidget()
         separator.setFixedWidth(1)
         separator.setStyleSheet("background-color: #444;")
-        self.layout.addWidget(separator)
+        self.content_layout.addWidget(separator)
         
         return buttons_layout
 
 class RibbonWidget(QTabWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(120)
+        self.setFixedHeight(130) # Increased from 120 to accommodate scrollbar
         self.setStyleSheet("""
-            QTabWidget::pane { border-top: 1px solid #333; background: #2b2b2b; }
+            QTabWidget::pane { border-top: 1px solid #333; background: #2b2b2b; top: -1px; }
             QTabBar::tab { 
-                background: #333; color: #aaa; padding: 8px 25px; 
+                background: #333; color: #aaa; padding: 6px 25px; 
                 border: 1px solid #444; border-bottom: none;
                 border-top-left-radius: 4px; border-top-right-radius: 4px;
                 margin-right: 2px;

@@ -1,6 +1,7 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QLabel, QLineEdit, 
                              QFormLayout, QDoubleSpinBox, QGroupBox, QComboBox)
 from PySide6.QtCore import Signal, Qt
+from app.units import UnitFormat, AngleFormat, UnitEngine
 
 class PropertiesPanel(QWidget):
     property_changed = Signal(str, object) # property_name, new_value
@@ -122,16 +123,35 @@ class PropertiesPanel(QWidget):
 
     def add_spinbox(self, label, value, key):
         # Add unit to label if it's a coordinate or dimension
-        # The parent MainWindow has the project
         main_window = self.window()
         unit_str = ""
-        if hasattr(main_window, "project") and key not in ["start_angle", "span_angle"]:
-            unit_str = f" ({main_window.project.unit})"
+        
+        if hasattr(main_window, "project"):
+            p = main_window.project
+            if key in ["start_angle", "span_angle"]:
+                formatted = UnitEngine.format_angle(value, AngleFormat(p.angle_unit_format), p.angle_precision)
+                unit_str = f" [{formatted}]"
+            else:
+                formatted = UnitEngine.format_length(value, UnitFormat(p.linear_unit_format), p.linear_precision, p.unit)
+                unit_str = f" [{formatted}]"
             
         spin = QDoubleSpinBox()
-        spin.setRange(-10000, 10000)
+        spin.setRange(-100000, 100000)
         spin.setValue(value)
-        spin.setDecimals(2)
+        
+        # Set precision based on project settings if it's a decimal format
+        if hasattr(main_window, "project"):
+            if key in ["start_angle", "span_angle"]:
+                spin.setDecimals(main_window.project.angle_precision)
+            else:
+                l_fmt = main_window.project.linear_unit_format
+                if l_fmt in [UnitFormat.DECIMAL.value, UnitFormat.ENGINEERING.value, UnitFormat.SCIENTIFIC.value]:
+                    spin.setDecimals(main_window.project.linear_precision)
+                else:
+                    spin.setDecimals(4) # More decimals for fractional conversion visibility
+        else:
+            spin.setDecimals(2)
+            
         spin.setSingleStep(1.0)
         spin.setFixedHeight(25)
         spin.setStyleSheet("""

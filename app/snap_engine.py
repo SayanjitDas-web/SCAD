@@ -1,9 +1,9 @@
 """
 Advanced CAD-like object snapping engine.
-Supports 9 snap types with distinct visual indicators.
+Supports 10 snap types with distinct visual indicators and extension tracking.
 """
 from enum import Enum, auto
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, List, Tuple, Set
 import math
 
@@ -26,6 +26,7 @@ class SnapType(Enum):
     TANGENT = auto()
     QUADRANT = auto()
     GRID = auto()
+    EXTENSION = auto()
 
 
 # Short labels for UI display
@@ -39,6 +40,7 @@ SNAP_LABELS = {
     SnapType.TANGENT: "Tangent",
     SnapType.QUADRANT: "Quadrant",
     SnapType.GRID: "Grid",
+    SnapType.EXTENSION: "Extension",
 }
 
 # Short abbreviations for snap indicator tooltips
@@ -52,6 +54,7 @@ SNAP_ABBREVS = {
     SnapType.TANGENT: "TAN",
     SnapType.QUADRANT: "QUA",
     SnapType.GRID: "GRD",
+    SnapType.EXTENSION: "EXT",
 }
 
 
@@ -60,15 +63,19 @@ class SnapResult:
     point: QPointF
     snap_type: SnapType
     distance: float
+    # Extension tracking: if snap_type is EXTENSION, this holds the source endpoint
+    extension_source: Optional[QPointF] = None
 
 
 class SnapEngine:
     """
     Finds the best snap point near a given position based on enabled snap types.
+    Uses Euclidean distance for accurate proximity detection.
     """
     def __init__(self):
         # All snaps enabled by default
         self.enabled_snaps: Set[SnapType] = set(SnapType)
+        self.snap_threshold_px: int = 20  # user-configurable threshold in pixels
 
     def is_enabled(self, snap_type: SnapType) -> bool:
         return snap_type in self.enabled_snaps
@@ -95,7 +102,7 @@ class SnapEngine:
         if not self.enabled_snaps:
             return None
 
-        threshold = 20 / max(transform_m11, 0.001)
+        threshold = self.snap_threshold_px / max(transform_m11, 0.001)
         candidates: List[SnapResult] = []
 
         # Collect geometry from project shapes using ShapeUtils
@@ -107,9 +114,6 @@ class SnapEngine:
 
         if project_shapes:
             for shape in project_shapes:
-                # Basic visibility check: if item exists in scene and is hidden, skip?
-                # Actually, simpler: we assume visible shapes are passed.
-                # However, for now, we'll decompose all and filter by distance.
                 geoms = ShapeUtils.get_decomposed_geometry(shape)
                 for g in geoms:
                     if g['type'] == 'line':
@@ -130,8 +134,6 @@ class SnapEngine:
         # Also still check scene for temporary/preview items if needed
         for item in scene.items():
             if item is temp_item:
-                # Still collect geometry from the item being drawn (temp_item)
-                # to allow snapping to its own start points, etc.
                 if isinstance(item, QGraphicsLineItem):
                     lines.append((item.line().p1(), item.line().p2()))
                 elif isinstance(item, QGraphicsRectItem):
@@ -140,7 +142,7 @@ class SnapEngine:
                     lines.append((r.topRight(), r.bottomRight()))
                     lines.append((r.bottomRight(), r.bottomLeft()))
                     lines.append((r.bottomLeft(), r.topLeft()))
-                    rects.append(r) # Add rect for center/midpoint snaps
+                    rects.append(r)
                 elif isinstance(item, QGraphicsEllipseItem):
                     r = item.rect()
                     c = r.center()
@@ -156,19 +158,10 @@ class SnapEngine:
                         if prev is not None:
                             path_segments.append((prev, p))
                         prev = p
-                # Add others if needed for preview snapping
                 continue
             
-            # We already handled project shapes via project_shapes list.
-            # No need to iterate over all items again unless they are markers/dims.
-            # This part is for non-project items that might still be in the scene,
-            # e.g., temporary drawing aids or items not represented in project_shapes.
-            if isinstance(item, QGraphicsLineItem) and not item.data(0): # data(0) might be a custom ID for project shapes
-                 # Probably a preview line from a tool
+            if isinstance(item, QGraphicsLineItem) and not item.data(0):
                  lines.append((item.line().p1(), item.line().p2()))
-            # If there are other types of temporary/non-project items that should be snapped to,
-            # their geometry extraction logic would go here.
-            # For now, we assume project_shapes covers all persistent geometry.
 
 
         # --- Endpoint ---
@@ -182,6 +175,19 @@ class SnapEngine:
             for p1, p2 in path_segments:
                 self._add_candidate(candidates, p1, pos, threshold, SnapType.ENDPOINT)
                 self._add_candidate(candidates, p2, pos, threshold, SnapType.ENDPOINT)
+
+        # --- Arc Endpoints ---
+        if self.is_enabled(SnapType.ENDPOINT):
+            for center, radius, start_angle, span_angle in arc_infos:
+                # Start point of arc
+                sa_rad = math.radians(start_angle)
+                ea_rad = math.radians(start_angle + span_angle)
+                arc_start = QPointF(center.x() + radius * math.cos(sa_rad),
+                                    center.y() - radius * math.sin(sa_rad))
+                arc_end = QPointF(center.x() + radius * math.cos(ea_rad),
+                                  center.y() - radius * math.sin(ea_rad))
+                self._add_candidate(candidates, arc_start, pos, threshold, SnapType.ENDPOINT)
+                self._add_candidate(candidates, arc_end, pos, threshold, SnapType.ENDPOINT)
 
         # --- Midpoint ---
         if self.is_enabled(SnapType.MIDPOINT):
@@ -224,7 +230,6 @@ class SnapEngine:
         # --- Intersection (line-line) ---
         if self.is_enabled(SnapType.INTERSECTION):
             all_segs = lines + path_segments
-            # Also add rect edges as segments
             for r in rects:
                 edges = [
                     (r.topLeft(), r.topRight()),
@@ -251,6 +256,26 @@ class SnapEngine:
                         for ip in pts:
                             self._add_candidate(candidates, ip, pos, threshold, SnapType.INTERSECTION)
 
+            # Circle-circle intersections
+            for i in range(len(circles)):
+                for j in range(i + 1, len(circles)):
+                    c1, r1x, r1y, is_c1 = circles[i]
+                    c2, r2x, r2y, is_c2 = circles[j]
+                    if is_c1 and is_c2 and r1x > 0 and r2x > 0:
+                        pts = self._circle_circle_intersections(c1, r1x, c2, r2x)
+                        for ip in pts:
+                            self._add_candidate(candidates, ip, pos, threshold, SnapType.INTERSECTION)
+
+        # --- Extension (virtual extension of line segments beyond endpoints) ---
+        if self.is_enabled(SnapType.EXTENSION):
+            ext_threshold = threshold * 3  # larger capture zone for extensions
+            for p1, p2 in lines + path_segments:
+                ext_pts = self._extension_point(pos, p1, p2, ext_threshold)
+                for ext_p, source_p in ext_pts:
+                    d = _euclidean(ext_p, pos)
+                    if d <= threshold:
+                        candidates.append(SnapResult(ext_p, SnapType.EXTENSION, d, extension_source=source_p))
+
         # --- Perpendicular (from start_point to lines/edges) ---
         if self.is_enabled(SnapType.PERPENDICULAR) and start_point is not None:
             all_segs = lines + path_segments
@@ -269,12 +294,17 @@ class SnapEngine:
                     self._add_candidate(candidates, foot, pos, threshold, SnapType.PERPENDICULAR)
 
         # --- Tangent (from start_point to circles) ---
-        if self.is_enabled(SnapType.TANGENT) and start_point is not None:
+        if self.is_enabled(SnapType.TANGENT):
             for c, rx, ry, is_circle in circles:
                 if is_circle and rx > 0:
-                    tps = self._tangent_points(start_point, c, rx)
-                    for tp in tps:
-                        self._add_candidate(candidates, tp, pos, threshold, SnapType.TANGENT)
+                    if start_point is not None:
+                        tps = self._tangent_points(start_point, c, rx)
+                        for tp in tps:
+                            self._add_candidate(candidates, tp, pos, threshold, SnapType.TANGENT)
+                    else:
+                        # Deferred Tangent Hint: Snap to nearest point on circle but label as TANGENT
+                        np = self._nearest_on_circle(pos, c, rx)
+                        self._add_candidate(candidates, np, pos, threshold, SnapType.TANGENT)
 
         # --- Nearest (closest point on any edge/curve) ---
         if self.is_enabled(SnapType.NEAREST):
@@ -296,6 +326,10 @@ class SnapEngine:
                 if is_circle and rx > 0:
                     np = self._nearest_on_circle(pos, c, rx)
                     self._add_candidate(candidates, np, pos, threshold, SnapType.NEAREST)
+                elif not is_circle and rx > 0 and ry > 0:
+                    # Nearest on ellipse via angular projection
+                    np = self._nearest_on_ellipse(pos, c, rx, ry)
+                    self._add_candidate(candidates, np, pos, threshold, SnapType.NEAREST)
 
         # --- Grid ---
         if self.is_enabled(SnapType.GRID) and grid_size > 0:
@@ -309,7 +343,6 @@ class SnapEngine:
             return None
 
         # Priority: exact geometry snaps > computed snaps > grid
-        # Primary snaps (0-6) should win over Nearest/Grid (7-8) if they are all within threshold
         priority = {
             SnapType.ENDPOINT: 0,
             SnapType.MIDPOINT: 1,
@@ -318,13 +351,13 @@ class SnapEngine:
             SnapType.QUADRANT: 4,
             SnapType.PERPENDICULAR: 5,
             SnapType.TANGENT: 6,
-            SnapType.NEAREST: 7,
-            SnapType.GRID: 8,
+            SnapType.EXTENSION: 7,
+            SnapType.NEAREST: 8,
+            SnapType.GRID: 9,
         }
 
         # Sort: first by primary/secondary group, then by distance
-        # This ensures if an endpoint is nearby, we take it over "nearest on line"
-        candidates.sort(key=lambda c: (1 if priority.get(c.snap_type, 99) >= 7 else 0, c.distance))
+        candidates.sort(key=lambda c: (1 if priority.get(c.snap_type, 99) >= 8 else 0, c.distance))
         return candidates[0]
 
     # -----------------------------------------------------------------------
@@ -333,7 +366,7 @@ class SnapEngine:
 
     @staticmethod
     def _add_candidate(candidates, point, cursor, threshold, snap_type):
-        d = _manhattan(point, cursor)
+        d = _euclidean(point, cursor)
         if d <= threshold:
             candidates.append(SnapResult(point, snap_type, d))
 
@@ -385,6 +418,79 @@ class SnapEngine:
         return results
 
     @staticmethod
+    def _circle_circle_intersections(c1, r1, c2, r2):
+        """Intersection points of two circles. Returns list of QPointF (0, 1, or 2)."""
+        dx = c2.x() - c1.x()
+        dy = c2.y() - c1.y()
+        d = math.sqrt(dx * dx + dy * dy)
+        
+        if d < 1e-10:
+            return []  # concentric
+        if d > r1 + r2 + 1e-10:
+            return []  # too far apart
+        if d < abs(r1 - r2) - 1e-10:
+            return []  # one inside the other
+        
+        a = (r1 * r1 - r2 * r2 + d * d) / (2 * d)
+        h_sq = r1 * r1 - a * a
+        if h_sq < 0:
+            h_sq = 0
+        h = math.sqrt(h_sq)
+        
+        # Point on line between centers at distance a from c1
+        mx = c1.x() + a * dx / d
+        my = c1.y() + a * dy / d
+        
+        if h < 1e-10:
+            # Tangent (single intersection)
+            return [QPointF(mx, my)]
+        
+        # Two intersection points
+        ox = h * dy / d
+        oy = h * dx / d
+        return [
+            QPointF(mx + ox, my - oy),
+            QPointF(mx - ox, my + oy),
+        ]
+
+    @staticmethod
+    def _extension_point(cursor, p1, p2, ext_threshold):
+        """
+        Find points on the virtual extension of segment p1-p2 beyond
+        both endpoints that are closest to the cursor.
+        Returns list of (extension_point, source_endpoint).
+        """
+        dx = p2.x() - p1.x()
+        dy = p2.y() - p1.y()
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq < 1e-10:
+            return []
+        
+        results = []
+        seg_len = math.sqrt(seg_len_sq)
+        ux, uy = dx / seg_len, dy / seg_len  # unit direction from p1 to p2
+        
+        # Extension beyond p2
+        # Project cursor onto the infinite line
+        t = ((cursor.x() - p1.x()) * dx + (cursor.y() - p1.y()) * dy) / seg_len_sq
+        if t > 1.0:
+            # Cursor is beyond p2
+            proj = QPointF(p1.x() + t * dx, p1.y() + t * dy)
+            # Check perpendicular distance from cursor to the line
+            perp_dist = abs((cursor.x() - p1.x()) * (-dy) + (cursor.y() - p1.y()) * dx) / seg_len
+            if perp_dist <= ext_threshold:
+                results.append((proj, p2))
+        
+        # Extension beyond p1
+        if t < 0.0:
+            proj = QPointF(p1.x() + t * dx, p1.y() + t * dy)
+            perp_dist = abs((cursor.x() - p1.x()) * (-dy) + (cursor.y() - p1.y()) * dx) / seg_len
+            if perp_dist <= ext_threshold:
+                results.append((proj, p1))
+        
+        return results
+
+    @staticmethod
     def _perpendicular_foot(point, seg_p1, seg_p2):
         """Perpendicular foot from point onto segment. Returns QPointF or None if off segment."""
         dx = seg_p2.x() - seg_p1.x()
@@ -425,6 +531,43 @@ class SnapEngine:
         )
 
     @staticmethod
+    def _nearest_on_ellipse(point, center, rx, ry):
+        """
+        Closest point on ellipse to point using iterative angular projection.
+        More accurate than treating it as a circle.
+        """
+        dx = point.x() - center.x()
+        dy = point.y() - center.y()
+        
+        # Initial angle estimate
+        theta = math.atan2(dy * rx, dx * ry)
+        
+        # A few Newton-like iterations for convergence
+        for _ in range(8):
+            cos_t = math.cos(theta)
+            sin_t = math.sin(theta)
+            ex = rx * cos_t
+            ey = ry * sin_t
+            # Tangent direction
+            tx = -rx * sin_t
+            ty = ry * cos_t
+            # Vector from ellipse point to target
+            vx = dx - ex
+            vy = dy - ey
+            # Project onto tangent
+            dot = vx * tx + vy * ty
+            tang_len_sq = tx * tx + ty * ty
+            if tang_len_sq < 1e-20:
+                break
+            dt = dot / tang_len_sq
+            theta += dt
+            if abs(dt) < 1e-10:
+                break
+        
+        return QPointF(center.x() + rx * math.cos(theta),
+                       center.y() + ry * math.sin(theta))
+
+    @staticmethod
     def _tangent_points(external_point, center, radius):
         """Tangent points from external_point to circle."""
         dx = external_point.x() - center.x()
@@ -445,8 +588,14 @@ class SnapEngine:
         return [t1, t2]
 
 
-def _manhattan(p1: QPointF, p2: QPointF) -> float:
-    return abs(p1.x() - p2.x()) + abs(p1.y() - p2.y())
+def _euclidean(p1: QPointF, p2: QPointF) -> float:
+    dx = p1.x() - p2.x()
+    dy = p1.y() - p2.y()
+    return math.sqrt(dx * dx + dy * dy)
+
+
+# Keep legacy alias for any code that might reference it
+_manhattan = _euclidean
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +607,8 @@ def draw_snap_indicator(painter, point: QPointF, snap_type: SnapType, size: floa
     Draw a distinct indicator at `point` for the given snap type.
     `size` should be pre-scaled for the current zoom level.
     """
+    # Boost size slightly for better visibility
+    size *= 1.2 
     pen = QPen(QColor(0, 255, 0), 2)
     painter.setPen(pen)
     painter.setBrush(QColor(0, 0, 0, 0))  # transparent fill
@@ -506,15 +657,11 @@ def draw_snap_indicator(painter, point: QPointF, snap_type: SnapType, size: floa
         painter.drawPolygon(poly)
 
     elif snap_type == SnapType.TANGENT:
-        # Diamond
+        # Circle with a tangent line (AutoCAD style)
         hs = s / 2
-        poly = QPolygonF([
-            QPointF(px, py - hs),
-            QPointF(px + hs, py),
-            QPointF(px, py + hs),
-            QPointF(px - hs, py),
-        ])
-        painter.drawPolygon(poly)
+        painter.drawEllipse(point, hs*0.7, hs*0.7)
+        # Small tangent line
+        painter.drawLine(QPointF(px - hs, py - hs*0.7), QPointF(px + hs, py - hs*0.7))
 
     elif snap_type == SnapType.QUADRANT:
         # Filled diamond (smaller)
@@ -534,3 +681,11 @@ def draw_snap_indicator(painter, point: QPointF, snap_type: SnapType, size: floa
         hs = s / 2
         painter.drawLine(QPointF(px - hs, py), QPointF(px + hs, py))
         painter.drawLine(QPointF(px, py - hs), QPointF(px, py + hs))
+
+    elif snap_type == SnapType.EXTENSION:
+        # Plus sign inside a circle
+        hs = s / 2
+        painter.drawEllipse(point, hs, hs)
+        qs = s / 3
+        painter.drawLine(QPointF(px - qs, py), QPointF(px + qs, py))
+        painter.drawLine(QPointF(px, py - qs), QPointF(px, py + qs))
